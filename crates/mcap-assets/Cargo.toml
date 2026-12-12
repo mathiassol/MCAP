@@ -7,3 +7,8 @@ license.workspace = true
 [dependencies]
 mcap-core = { workspace = true }
 anyhow = { workspace = true }
+serde_json = { workspace = true }
+parking_lot = { workspace = true }
+rayon = { workspace = true }
+zip = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }

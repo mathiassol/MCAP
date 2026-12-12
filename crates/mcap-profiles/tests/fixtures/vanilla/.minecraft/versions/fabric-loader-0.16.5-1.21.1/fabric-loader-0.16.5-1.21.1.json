@@ -1,0 +1,2 @@
+{ "id": "fabric-loader-0.16.5-1.21.1", "inheritsFrom": "1.21.1", "type": "release",
+  "libraries": [ { "name": "org.ow2.asm:asm:9.7.1" }, { "name": "net.fabricmc:fabric-loader:0.16.5" } ] }

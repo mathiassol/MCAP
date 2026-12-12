@@ -5,5 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-mcap-core = { workspace = true }
 anyhow = { workspace = true }
+egui = "0.38"
+egui-wgpu = "0.38"
+bytemuck = { workspace = true }
+glam = { workspace = true }
+parking_lot = { workspace = true }

@@ -1,0 +1,4 @@
+{ "id": "1.21.1", "type": "release", "mainClass": "cpw.mods.bootstraplauncher.BootstrapLauncher",
+  "launcher": { "name": "NeoForge Test", "pack": "Custom", "version": "1.0",
+    "loaderVersion": { "version": "21.1.268", "rawVersion": "21.1.268", "recommended": false, "type": "NeoForge" },
+    "lastPlayed": "2024-09-01T08:00:00Z" } }

@@ -1,0 +1,654 @@
+//! Application state, layout and frame loop.
+
+use crate::colors;
+use crate::map_view::{self, MapCamera, MapOptions};
+use crate::summary::SummaryCache;
+use crate::theme::{self, ACCENT, ACCENT_TEXT, BORDER, PANEL, RAISED, TEXT, TEXT_DIM, TEXT_FAINT};
+use crate::tiles::{Quality, Source, TileManager};
+use crate::world::{self, LoadedWorld, ProfileData, WorldSpec};
+use crate::world_view::PlayState;
+use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
+use egui_phosphor::regular as icon;
+use glam::DVec2;
+use mcap_core::{BiomeId, biome};
+use mcap_render::map::{MapPaint, MapRenderer, MapStyle};
+use mcap_render::world::WorldRenderer;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Instant;
+
+pub const TEXTURE_SLOTS: u32 = 2048;
+
+pub fn icon() -> egui::IconData {
+    // Monochrome isometric-cube mark drawn procedurally (crisp at any size).
+    let s = 64usize;
+    let mut rgba = vec![0u8; s * s * 4];
+    let c = (s as f32 / 2.0, s as f32 / 2.0);
+    for y in 0..s {
+        for x in 0..s {
+            let (px, py) = (x as f32 + 0.5 - c.0, y as f32 + 0.5 - c.1);
+            // Hexagon outline of an isometric cube.
+            let r = 26.0;
+            let ax = px.abs();
+            let inside = ax <= r * 0.866 && py.abs() + ax * 0.577 <= r;
+            if !inside {
+                continue;
+            }
+            let top = py < 0.0 && py.abs() + ax * 0.577 > ax * 0.577 * 2.0 - 0.0 && py + ax * 0.577 <= 0.0;
+            let shade = if top {
+                245
+            } else if px < 0.0 {
+                170
+            } else {
+                105
+            };
+            let i = (y * s + x) * 4;
+            rgba[i..i + 4].copy_from_slice(&[shade, shade, shade, 255]);
+        }
+    }
+    egui::IconData { rgba, width: s as u32, height: s as u32 }
+}
+
+/// A selectable world source in the sidebar.
+#[derive(Clone)]
+pub struct Target {
+    pub id: String,
+    pub name: String,
+    pub detail: String,
+    pub mc_version: String,
+    pub profile: Option<Arc<mcap_profiles::Profile>>,
+    pub worlds: Vec<(String, i64)>,
+}
+
+enum LoadMsg {
+    Progress(String),
+    Done(Result<(Arc<ProfileData>, LoadedWorld), String>),
+}
+
+pub struct App {
+    targets: Vec<Target>,
+    selected: usize,
+    seed_text: String,
+    applied_seed: Option<i64>,
+    world: Option<Arc<LoadedWorld>>,
+    profile_data: Option<Arc<ProfileData>>,
+    loading: Option<(String, Receiver<LoadMsg>)>,
+    error: Option<String>,
+    tiles: TileManager,
+    cam: MapCamera,
+    opts: MapOptions,
+    palette_len: usize,
+    play: Option<PlayState>,
+    hover: Option<HoverInfo>,
+    goto_text: String,
+    started: Instant,
+    radius: i32,
+    uploaded_epoch: u64,
+}
+
+struct HoverInfo {
+    block: (i64, i64),
+    biome: BiomeId,
+    height: f32,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::install(&cc.egui_ctx);
+        if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            let map = MapRenderer::new(&rs.device, rs.target_format);
+            let mut world = WorldRenderer::new(&rs.device, rs.target_format);
+            world.init_block_textures(&rs.device, TEXTURE_SLOTS);
+            let mut r = rs.renderer.write();
+            r.callback_resources.insert(map);
+            r.callback_resources.insert(world);
+        }
+        let targets = crate::profiles_glue::discover_targets();
+        let mut app = App {
+            targets,
+            selected: 0,
+            seed_text: String::new(),
+            applied_seed: None,
+            world: None,
+            profile_data: None,
+            loading: None,
+            error: None,
+            tiles: TileManager::new(),
+            cam: MapCamera::default(),
+            opts: MapOptions {
+                style: MapStyle::Biomes,
+                quality: Quality::Terrain,
+                chunk_grid: true,
+                region_grid: false,
+                contours: false,
+                relief: 1.0,
+            },
+            palette_len: 0,
+            play: None,
+            hover: None,
+            goto_text: String::new(),
+            started: Instant::now(),
+            radius: 20,
+            uploaded_epoch: 0,
+        };
+        app.seed_text = random_seed().to_string();
+        app.apply();
+        app
+    }
+
+    fn current_seed(&self) -> i64 {
+        mcap_core::parse_seed(&self.seed_text).unwrap_or(0)
+    }
+
+    /// (Re)load the world for the selected target + seed.
+    fn apply(&mut self) {
+        let Some(t) = self.targets.get(self.selected).cloned() else {
+            self.error = Some("No Minecraft installation found. Install Minecraft or a launcher profile and restart.".into());
+            return;
+        };
+        let seed = self.current_seed();
+        self.applied_seed = Some(seed);
+        let world = t.profile.as_ref().and_then(|p| p.worlds.iter().find(|w| w.seed == Some(seed)).cloned());
+        let data_id = format!("{}|{}", t.id, world.as_ref().map(|w| w.dir.display().to_string()).unwrap_or_default());
+        let spec = WorldSpec {
+            profile_id: data_id.clone(),
+            mc_version: t.mc_version.clone(),
+            profile: t.profile.clone(),
+            world,
+            seed,
+            dimension: "minecraft:overworld".into(),
+        };
+        let reuse = self.profile_data.clone().filter(|d| d.profile_id == data_id);
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let progress = |s: &str| {
+                let _ = tx.send(LoadMsg::Progress(s.to_string()));
+            };
+            let result = (|| -> anyhow::Result<(Arc<ProfileData>, LoadedWorld)> {
+                let data = match reuse {
+                    Some(d) => d,
+                    None => Arc::new(world::load_profile_data(&spec, &progress)?),
+                };
+                progress("Preparing generator");
+                let w = world::build_world(spec, &data, TEXTURE_SLOTS)?;
+                Ok((data, w))
+            })();
+            let _ = tx.send(LoadMsg::Done(result.map_err(|e| format!("{e:#}"))));
+        });
+        self.loading = Some(("Loading".into(), rx));
+        self.error = None;
+    }
+
+    fn poll_loading(&mut self) {
+        let Some((label, rx)) = &mut self.loading else { return };
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                LoadMsg::Progress(s) => *label = s,
+                LoadMsg::Done(Ok((data, w))) => {
+                    self.profile_data = Some(data);
+                    let w = Arc::new(w);
+                    self.install_world(w);
+                    self.loading = None;
+                    // Dev/testing hook: jump straight into Play mode.
+                    if std::env::var_os("MCAP_AUTOPLAY").is_some() && self.play.is_none() {
+                        self.enter_play();
+                    }
+                    return;
+                }
+                LoadMsg::Done(Err(e)) => {
+                    self.error = Some(e);
+                    self.loading = None;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn install_world(&mut self, w: Arc<LoadedWorld>) {
+        let looks = w.looks.clone();
+        let colorize: Arc<crate::summary::Colorizer> = Arc::new(move |b, bi| looks.map_color(b, bi));
+        let generator = w.generator.clone();
+        let sea = generator.info().sea_level;
+        self.tiles.set_source(|epoch| {
+            Some(Source {
+                epoch,
+                generator,
+                sea_level: sea,
+                summaries: Arc::new(SummaryCache::new(24_000, colorize)),
+                exact: None,
+                snowy: crate::tiles::snowy_table(),
+            })
+        });
+        self.palette_len = 0;
+        self.world = Some(w);
+    }
+
+    fn upload_tiles(&mut self, frame: &eframe::Frame) {
+        let Some(rs) = frame.wgpu_render_state() else { return };
+        let results = self.tiles.poll(32);
+        let mut r = rs.renderer.write();
+        let Some(map) = r.callback_resources.get_mut::<MapRenderer>() else { return };
+        // New biomes may have been interned by generation: refresh palette rows.
+        let n = biome::count();
+        if n != self.palette_len {
+            let rows = colors::build_rows(self.world.as_ref().map(|w| &*w.pack));
+            for (i, row) in rows.iter().enumerate() {
+                map.set_palette_row(&rs.queue, i as u32, row);
+            }
+            self.palette_len = n;
+        }
+        if self.tiles.epoch() != self.uploaded_epoch {
+            map.evict_all();
+            self.uploaded_epoch = self.tiles.epoch();
+        }
+        for t in results {
+            map.upload(&rs.queue, t.key.pack(), &t.data);
+        }
+    }
+
+    fn update_hover(&mut self, block: Option<(i64, i64)>) {
+        let (Some(b), Some(w)) = (block, &self.world) else {
+            self.hover = None;
+            return;
+        };
+        if self.hover.as_ref().is_some_and(|h| h.block == b) {
+            return;
+        }
+        let g = &w.generator;
+        let mut h = [0f32];
+        g.approx_heights(b.0 as i32, b.1 as i32, 1, 1, 1, &mut h);
+        let qy = ((h[0].max(g.info().sea_level as f32) as i32) - 1) >> 2;
+        let bi = g.biome_at_quart((b.0 >> 2) as i32, qy, (b.1 >> 2) as i32);
+        self.hover = Some(HoverInfo { block: b, biome: bi, height: h[0] });
+    }
+
+    fn enter_play(&mut self) {
+        let Some(w) = &self.world else { return };
+        let looks: Arc<dyn crate::mesher::BlockLooks> = w.looks.clone();
+        self.play = Some(PlayState::new(w.generator.clone(), None, looks, self.cam.center.x, self.cam.center.y, self.radius));
+    }
+
+    // ----------------------------------------------------------------------------------- UI
+
+    fn sidebar(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icon::CUBE).font(theme::icons(20.0)).color(TEXT));
+            ui.label(RichText::new("MCAP").font(theme::bold(17.0)).color(TEXT));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(format!("v{}", crate::VERSION)).font(theme::mono(11.0)).color(TEXT_FAINT));
+            });
+        });
+        ui.add_space(14.0);
+
+        section(ui, "Profile");
+        let mut clicked = None;
+        egui::ScrollArea::vertical().id_salt("profiles").max_height(220.0).show(ui, |ui| {
+            for (i, t) in self.targets.iter().enumerate() {
+                let sel = i == self.selected;
+                if profile_row(ui, sel, &t.name, &t.detail).clicked() {
+                    clicked = Some(i);
+                }
+            }
+            if self.targets.is_empty() {
+                ui.label(RichText::new("No profiles found").color(TEXT_DIM));
+            }
+        });
+        if let Some(i) = clicked {
+            if i != self.selected {
+                self.selected = i;
+                self.profile_data = None;
+                self.apply();
+            }
+        }
+
+        ui.add_space(12.0);
+        section(ui, "Seed");
+        let mut apply = false;
+        ui.horizontal(|ui| {
+            let te = egui::TextEdit::singleline(&mut self.seed_text)
+                .font(theme::mono(13.0))
+                .hint_text("Seed or text")
+                .desired_width(ui.available_width() - 64.0)
+                .margin(Margin::symmetric(8, 6));
+            let r = ui.add(te);
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                apply = true;
+            }
+            if icon_button(ui, icon::DICE_FIVE, "Random seed").clicked() {
+                self.seed_text = random_seed().to_string();
+                apply = true;
+            }
+            if icon_button(ui, icon::COPY, "Copy seed").clicked() {
+                ui.ctx().copy_text(self.current_seed().to_string());
+            }
+        });
+        let worlds: Vec<(String, i64)> = self.targets.get(self.selected).map(|t| t.worlds.clone()).unwrap_or_default();
+        if !worlds.is_empty() {
+            ui.add_space(2.0);
+            egui::ComboBox::from_id_salt("worlds")
+                .width(ui.available_width())
+                .selected_text(RichText::new("Use a seed from a saved world").color(TEXT_DIM))
+                .show_ui(ui, |ui| {
+                    for (name, seed) in &worlds {
+                        if ui.selectable_label(false, format!("{name}   {seed}")).clicked() {
+                            self.seed_text = seed.to_string();
+                            apply = true;
+                        }
+                    }
+                });
+        }
+        if apply || (self.applied_seed != Some(self.current_seed()) && !ui.ctx().egui_wants_keyboard_input()) {
+            if self.applied_seed != Some(self.current_seed()) {
+                self.apply();
+            }
+        }
+
+        ui.add_space(12.0);
+        section(ui, "Generation");
+        let q = segmented(
+            ui,
+            "quality",
+            self.opts.quality as usize,
+            &[("Biomes", "Instant climate + biome map"), ("Terrain", "Native 1:1 terrain when zoomed in"), ("Exact", "Real game server: structures, trees, mods")],
+        );
+        let nq = [Quality::Biomes, Quality::Terrain, Quality::Exact][q];
+        if nq != self.opts.quality {
+            self.opts.quality = nq;
+        }
+        ui.label(
+            RichText::new(match self.opts.quality {
+                Quality::Biomes => "Biomes and elevation at any zoom.",
+                Quality::Terrain => "Exact native terrain and surface blocks below 2 blocks/px.",
+                Quality::Exact => "Runs the real game headless for full detail incl. mods.",
+            })
+            .small()
+            .color(TEXT_FAINT),
+        );
+
+        ui.add_space(12.0);
+        section(ui, "Map");
+        let s = segmented(ui, "style", self.opts.style as usize, &[("Biomes", ""), ("Terrain", ""), ("Mono", "")]);
+        self.opts.style = [MapStyle::Biomes, MapStyle::Terrain, MapStyle::Mono][s];
+        ui.add_space(4.0);
+        toggle_row(ui, "Chunk grid", &mut self.opts.chunk_grid);
+        toggle_row(ui, "Region grid", &mut self.opts.region_grid);
+        toggle_row(ui, "Contour lines", &mut self.opts.contours);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Relief").color(TEXT_DIM));
+            ui.add(egui::Slider::new(&mut self.opts.relief, 0.0..=3.0).show_value(false));
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("3D distance").color(TEXT_DIM));
+            ui.add(egui::Slider::new(&mut self.radius, 6..=40).suffix(" ch"));
+        });
+
+        // Bottom: hover + status.
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            ui.add_space(4.0);
+            let busy = self.tiles.busy();
+            let (glyph, status) = if let Some((l, _)) = &self.loading {
+                (spinner(self.started), format!("{l}…"))
+            } else if busy > 0 {
+                (spinner(self.started), format!("generating · {busy} queued"))
+            } else {
+                (icon::CHECK, format!("ready · {:.0} ms/tile", self.tiles.last_tile_ms))
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(glyph).font(theme::icons(12.0)).color(TEXT_FAINT));
+                ui.label(RichText::new(status).font(theme::mono(11.0)).color(TEXT_FAINT));
+            });
+            if let Some(w) = &self.world {
+                let v = w.pack.version().map(|v| v.id.clone()).unwrap_or_default();
+                ui.label(RichText::new(format!("{v} · {:?} · seed {}", w.generator.info().dialect, w.spec.seed)).font(theme::mono(11.0)).color(TEXT_FAINT));
+            }
+            ui.add_space(6.0);
+            if let Some(h) = &self.hover {
+                Frame::new().fill(RAISED).corner_radius(8).stroke(Stroke::new(1.0, BORDER)).inner_margin(10).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(colors::pretty_biome(biome::name(h.biome))).font(theme::bold(14.0)).color(TEXT));
+                    ui.label(RichText::new(format!("X {}   Z {}", h.block.0, h.block.1)).font(theme::mono(12.0)).color(TEXT_DIM));
+                    ui.label(RichText::new(format!("≈ Y {:.0}   chunk {} {}", h.height, h.block.0 >> 4, h.block.1 >> 4)).font(theme::mono(12.0)).color(TEXT_FAINT));
+                });
+            }
+            if self.world.as_ref().is_some_and(|w| w.preview) {
+                ui.label(RichText::new("Preview terrain — native generator for this version not available yet").color(theme::WARN).small());
+            }
+            if let Some(e) = &self.error {
+                ui.add_space(6.0);
+                ui.label(RichText::new(e).color(theme::ERR).small());
+            }
+        });
+    }
+
+    fn map_panel(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        let (rect, resp) = map_view::allocate(ui);
+        let animating = self.cam.input(ui, &resp, rect);
+        if resp.double_clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let w = self.cam.screen_to_world(rect, ui.ctx().pixels_per_point(), p);
+                self.cam.center = w;
+                self.cam.target_zoom = (self.cam.target_zoom + 1.0).min(map_view::MAX_ZOOM);
+            }
+        }
+        let ppp = ui.ctx().pixels_per_point();
+        let sea = self.world.as_ref().map(|w| w.generator.info().sea_level as f32).unwrap_or(63.0);
+        let hover_pos = resp.hover_pos();
+        let mut hover_block = None;
+        if let Some(rs) = frame.wgpu_render_state() {
+            let mut r = rs.renderer.write();
+            if let Some(map) = r.callback_resources.get_mut::<MapRenderer>() {
+                let f = map_view::plan_frame(&self.cam, rect, ppp, &self.opts, &self.tiles, map, sea, hover_pos);
+                map.prepare(&rs.device, &rs.queue, &f.gpu, &f.tiles);
+                hover_block = f.hover_block;
+            }
+        }
+        ui.painter().add(egui::Shape::Callback(mcap_render::egui_wgpu::Callback::new_paint_callback(rect, MapPaint)));
+        map_view::draw_overlays(ui, &self.cam, rect);
+        self.update_hover(hover_block);
+        if self.world.is_none() {
+            let msg = if let Some((l, _)) = &self.loading { format!("{l}…") } else { self.error.clone().unwrap_or_default() };
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, theme::mono(13.0), TEXT_DIM);
+        }
+
+        // Floating controls: go-to (top right).
+        egui::Area::new(egui::Id::new("goto")).fixed_pos(rect.right_top() + Vec2::new(-276.0, 14.0)).show(ui.ctx(), |ui| {
+            Frame::new().fill(PANEL).corner_radius(8).stroke(Stroke::new(1.0, BORDER)).inner_margin(Margin::symmetric(8, 6)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(icon::CROSSHAIR).font(theme::icons(15.0)).color(TEXT_DIM));
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.goto_text)
+                            .font(theme::mono(12.0))
+                            .hint_text("x z  — go to")
+                            .desired_width(150.0)
+                            .frame(Frame::NONE),
+                    );
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        let nums: Vec<f64> =
+                            self.goto_text.split(|c: char| c == ',' || c.is_whitespace()).filter_map(|s| s.trim().parse().ok()).collect();
+                        if nums.len() >= 2 {
+                            self.cam.center = DVec2::new(nums[0], nums[nums.len() - 1]);
+                        }
+                    }
+                    if icon_button(ui, icon::MAGNIFYING_GLASS_MINUS, "Zoom out").clicked() {
+                        self.cam.target_zoom = (self.cam.target_zoom - 1.0).max(map_view::MIN_ZOOM);
+                    }
+                    if icon_button(ui, icon::MAGNIFYING_GLASS_PLUS, "Zoom in").clicked() {
+                        self.cam.target_zoom = (self.cam.target_zoom + 1.0).min(map_view::MAX_ZOOM);
+                    }
+                });
+            });
+        });
+
+        // Play button (bottom right).
+        let can_play = self.world.is_some();
+        let size = Vec2::new(148.0, 46.0);
+        let prect = egui::Rect::from_min_size(rect.right_bottom() - size - Vec2::new(22.0, 22.0), size);
+        let presp = ui.interact(prect, ui.scope_id().with("play"), Sense::click());
+        let t = ui.ctx().animate_bool_with_time(presp.id, presp.hovered() && can_play, 0.12);
+        let p = ui.painter();
+        let fill = if can_play { Color32::from_gray((236.0 + 19.0 * t) as u8) } else { Color32::from_gray(70) };
+        p.rect_filled(prect.expand(2.0 * t), 11.0, fill);
+        p.text(prect.center() - Vec2::new(14.0, 0.0), egui::Align2::RIGHT_CENTER, icon::PLAY, theme::icons(17.0), ACCENT_TEXT);
+        p.text(prect.center() - Vec2::new(6.0, 0.0), egui::Align2::LEFT_CENTER, "Play", theme::bold(15.0), ACCENT_TEXT);
+        if presp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Fly through this spot in 3D · Esc to return").clicked() && can_play {
+            self.enter_play();
+        }
+
+        if animating || self.tiles.busy() > 0 || self.loading.is_some() {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn play_panel(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        let rect = ui.max_rect();
+        let ctx = ui.ctx().clone();
+        let Some(play) = &mut self.play else { return };
+        if !play.update(&ctx) {
+            if let Some((x, z)) = play.exit_to {
+                self.cam.center = DVec2::new(x, z);
+            }
+            if let Some(rs) = frame.wgpu_render_state() {
+                if let Some(w) = rs.renderer.write().callback_resources.get_mut::<WorldRenderer>() {
+                    w.clear_chunks();
+                }
+            }
+            self.play = None;
+            return;
+        }
+        let mut stats = Default::default();
+        if let Some(rs) = frame.wgpu_render_state() {
+            let mut r = rs.renderer.write();
+            if let Some(wr) = r.callback_resources.get_mut::<WorldRenderer>() {
+                play.stream(wr, &rs.device, &rs.queue);
+                if let Some(w) = &self.world {
+                    for (asset_layer, slot) in w.looks.resident.take_pending() {
+                        wr.write_block_texture(&rs.queue, slot, &w.looks.layer_mips(asset_layer));
+                    }
+                }
+                let ppp = ctx.pixels_per_point();
+                let size = ((rect.width() * ppp) as u32, (rect.height() * ppp) as u32);
+                wr.prepare_frame(&rs.device, &rs.queue, size, &play.cam, &play.scene());
+                stats = wr.stats;
+            }
+        }
+        let biome_name = self
+            .world
+            .as_ref()
+            .map(|w| {
+                let p = play.cam.pos;
+                colors::pretty_biome(biome::name(w.generator.biome_at_quart((p.x.floor() as i32) >> 2, (p.y.floor() as i32) >> 2, (p.z.floor() as i32) >> 2)))
+            })
+            .unwrap_or_default();
+        play.ui(ui, rect, stats, &biome_name);
+        ctx.request_repaint();
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.poll_loading();
+        self.upload_tiles(frame);
+        if self.play.is_some() {
+            egui::CentralPanel::default().frame(Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| self.play_panel(ui, frame));
+            return;
+        }
+        egui::Panel::left("side")
+            .exact_size(296.0)
+            .resizable(false)
+            .frame(Frame::new().fill(PANEL).inner_margin(Margin::same(16)).stroke(Stroke::new(1.0, BORDER)))
+            .show(ui, |ui| self.sidebar(ui));
+        egui::CentralPanel::default().frame(Frame::NONE.fill(theme::BG)).show(ui, |ui| self.map_panel(ui, frame));
+    }
+}
+
+// ------------------------------------------------------------------------------- widgets
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.label(RichText::new(title.to_uppercase()).font(theme::bold(10.5)).color(TEXT_FAINT).extra_letter_spacing(1.2));
+    ui.add_space(2.0);
+}
+
+fn profile_row(ui: &mut egui::Ui, selected: bool, name: &str, detail: &str) -> egui::Response {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::click());
+    let p = ui.painter();
+    let bg = if selected {
+        Color32::from_rgb(0x24, 0x26, 0x2B)
+    } else if resp.hovered() {
+        Color32::from_rgb(0x1C, 0x1D, 0x21)
+    } else {
+        Color32::TRANSPARENT
+    };
+    p.rect_filled(rect, 7.0, bg);
+    if selected {
+        p.rect_filled(egui::Rect::from_min_size(rect.left_top() + Vec2::new(0.0, 10.0), Vec2::new(2.5, 24.0)), 2.0, ACCENT);
+    }
+    p.text(rect.left_top() + Vec2::new(12.0, 8.0), egui::Align2::LEFT_TOP, name, theme::bold(13.0), TEXT);
+    p.text(rect.left_top() + Vec2::new(12.0, 26.0), egui::Align2::LEFT_TOP, detail, theme::mono(10.5), TEXT_DIM);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn icon_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
+    ui.add(egui::Button::new(RichText::new(glyph).font(theme::icons(16.0)).color(TEXT)).frame(false).min_size(Vec2::new(24.0, 24.0)))
+        .on_hover_text(tip)
+}
+
+fn segmented(ui: &mut egui::Ui, id: &str, current: usize, items: &[(&str, &str)]) -> usize {
+    let mut out = current;
+    let w = ui.available_width();
+    let h = 30.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let p = ui.painter().clone();
+    p.rect_filled(rect, 7.0, theme::BG);
+    p.rect_stroke(rect, 7.0, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+    let seg = w / items.len() as f32;
+    for (i, (label, tip)) in items.iter().enumerate() {
+        let r = egui::Rect::from_min_size(rect.min + Vec2::new(seg * i as f32, 0.0), Vec2::new(seg, h)).shrink(3.0);
+        let resp = ui.interact(r, ui.id().with((id, i)), Sense::click());
+        let resp = if tip.is_empty() { resp } else { resp.on_hover_text(*tip) };
+        if resp.clicked() {
+            out = i;
+        }
+        let sel = i == out;
+        if sel {
+            p.rect_filled(r, 5.0, Color32::from_rgb(0x2C, 0x2E, 0x34));
+        } else if resp.hovered() {
+            p.rect_filled(r, 5.0, Color32::from_rgb(0x1E, 0x20, 0x24));
+        }
+        p.text(r.center(), egui::Align2::CENTER_CENTER, *label, if sel { theme::bold(12.5) } else { egui::FontId::proportional(12.5) }, if sel { TEXT } else { TEXT_DIM });
+    }
+    out
+}
+
+fn toggle_row(ui: &mut egui::Ui, label: &str, v: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).color(TEXT_DIM));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 16.0), Sense::click());
+            if resp.clicked() {
+                *v = !*v;
+            }
+            let t = ui.ctx().animate_bool_responsive(resp.id, *v);
+            let p = ui.painter();
+            p.rect_filled(rect, 8.0, Color32::from_gray((0x2A as f32 + t * (0xE6 - 0x2A) as f32) as u8));
+            let x = egui::lerp(rect.left() + 8.0..=rect.right() - 8.0, t);
+            p.circle_filled(egui::pos2(x, rect.center().y), 6.0, if *v { ACCENT_TEXT } else { TEXT_DIM });
+        });
+    });
+}
+
+fn spinner(start: Instant) -> &'static str {
+    const F: [&str; 4] = [icon::CIRCLE_NOTCH, icon::CIRCLE_NOTCH, icon::SPINNER, icon::SPINNER];
+    F[(start.elapsed().as_millis() / 150 % 4) as usize]
+}
+
+fn random_seed() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let n = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(1) as u64;
+    let mut x = n ^ 0x9E37_79B9_7F4A_7C15;
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51afd7ed558ccd);
+    x ^= x >> 33;
+    x as i64
+}

@@ -1,0 +1,2 @@
+{ "id": "1.21.1-forge-52.0.20", "inheritsFrom": "1.21.1",
+  "arguments": { "game": ["--launchTarget", "forge_client", "--fml.forgeVersion", "52.0.20", "--fml.mcVersion", "1.21.1"] } }

@@ -49,6 +49,12 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
+# The installer is downloaded by users first; optimise it for size.
+[profile.release.package.mcap-setup]
+opt-level = "z"
+[profile.release.package.mcap-update]
+opt-level = "z"
+
 # Worldgen math is hot even in debug builds; keep dev builds usable.
 [profile.dev.package."*"]
 opt-level = 2

@@ -6,4 +6,14 @@ license.workspace = true
 
 [dependencies]
 mcap-core = { workspace = true }
+mcap-render = { workspace = true }
 anyhow = { workspace = true }
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
+egui-phosphor = "0.15"
+mcap-worldgen = { workspace = true }
+mcap-assets = { workspace = true }
+glam = { workspace = true }
+parking_lot = { workspace = true }
+rayon = { workspace = true }
+crossbeam-channel = "0.5"
+mcap-profiles = { workspace = true }

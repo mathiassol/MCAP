@@ -1,0 +1,2 @@
+{ "id": "1.21.4", "type": "release", "releaseTime": "2024-12-03T10:12:57+00:00",
+  "downloads": { "client": { "sha1": "a7e5a6024bfd3cd614625aa05629adf760020304", "size": 1, "url": "https://example.invalid/client.jar" } } }

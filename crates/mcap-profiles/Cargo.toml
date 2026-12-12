@@ -6,4 +6,16 @@ license.workspace = true
 
 [dependencies]
 mcap-core = { workspace = true }
+mcap-anvil = { workspace = true }
 anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rayon = { workspace = true }
+zip = { workspace = true }
+flate2 = { workspace = true }
+ureq = { workspace = true }
+parking_lot = { workspace = true }
+log = { workspace = true }
+sha1 = "0.10"
+toml = "0.9"
+rusqlite = { version = "0.37", features = ["bundled"] }
