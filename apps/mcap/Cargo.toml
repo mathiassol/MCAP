@@ -1,0 +1,9 @@
+[package]
+name = "mcap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mcap-core = { workspace = true }
+anyhow = { workspace = true }

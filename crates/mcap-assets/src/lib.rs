@@ -1,0 +1,1 @@
+//! mcap-assets (in progress)
