@@ -11,3 +11,7 @@ serde_json = { workspace = true }
 md-5 = { workspace = true }
 sha2 = { workspace = true }
 rayon = { workspace = true }
+parking_lot = { workspace = true }
+
+[dev-dependencies]
+mcap-anvil = { workspace = true }
