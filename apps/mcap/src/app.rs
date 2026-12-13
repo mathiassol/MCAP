@@ -101,6 +101,7 @@ pub struct App {
     dims: Vec<(String, bool)>,
     play_after_eula: bool,
     play_without_exact: bool,
+    server_wanted: bool,
     store: Option<Arc<crate::store::WorldStore>>,
 }
 
@@ -162,6 +163,7 @@ impl App {
             dims: Vec::new(),
             play_after_eula: false,
             play_without_exact: false,
+            server_wanted: false,
             store: None,
         };
         app.selected = app.targets.iter().position(|t| t.id == st.target).unwrap_or(0);
@@ -170,7 +172,7 @@ impl App {
         app.cam.zoom = st.zoom.clamp(map_view::MIN_ZOOM, map_view::MAX_ZOOM);
         app.cam.target_zoom = app.cam.zoom;
         app.opts.style = [MapStyle::Biomes, MapStyle::Terrain, MapStyle::Mono][(st.style as usize).min(2)];
-        app.opts.exact = st.exact;
+        app.opts.exact = true;
         app.opts.chunk_grid = st.chunk_grid;
         app.opts.region_grid = st.region_grid;
         app.opts.contours = st.contours;
@@ -303,7 +305,7 @@ impl App {
 
     /// Start (or keep) the real-game server when Exact quality is selected.
     fn ensure_exact(&mut self) {
-        let wanted = self.opts.exact || self.play.is_some();
+        let wanted = self.server_wanted || self.play.is_some();
         if !wanted || self.exact.is_some() || self.exact_error.is_some() || self.eula_prompt {
             return;
         }
@@ -349,7 +351,7 @@ impl App {
                         accepted = true;
                     }
                     if ui.button(if self.play_after_eula { "Play without it" } else { "Cancel" }).clicked() {
-                        self.opts.exact = false;
+                        self.server_wanted = false;
                         close = true;
                     }
                 });
@@ -534,17 +536,18 @@ impl App {
 
         ui.add_space(12.0);
         section(ui, "Real game");
-        let was = self.opts.exact;
-        toggle_row(ui, "Show real chunks on map", &mut self.opts.exact);
-        if was != self.opts.exact {
-            self.tiles.exact_toggled(self.opts.exact);
+        if self.exact.is_none() {
+            let b = egui::Button::new(RichText::new("Start game server").color(TEXT)).min_size(Vec2::new(ui.available_width(), 28.0));
+            if ui.add(b).on_hover_text("Warm up the real game now so Play shows trees and structures right away").clicked() {
+                self.server_wanted = true;
+            }
         }
         ui.label(
-            RichText::new("Play generates the real game around you (trees, structures, mods). Those areas stay saved and show on the map when this is on.")
-            .small()
-            .color(TEXT_FAINT),
+            RichText::new("Play generates the real game around you (trees, structures, mods) only while you're in 3D. Generated areas stay saved and show on the map.")
+                .small()
+                .color(TEXT_FAINT),
         );
-        if self.opts.exact || self.exact.is_some() {
+        if self.exact.is_some() || self.exact_error.is_some() {
             ui.add_space(4.0);
             if let Some(e) = &self.exact_error {
                 ui.label(RichText::new(e).small().color(theme::ERR));
@@ -736,6 +739,9 @@ impl App {
                 if let Some(w) = rs.renderer.write().callback_resources.get_mut::<WorldRenderer>() {
                     w.clear_chunks();
                 }
+            }
+            if let Some(b) = &self.exact {
+                b.stop_generating();
             }
             self.play = None;
             return;

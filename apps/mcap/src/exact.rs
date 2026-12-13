@@ -180,6 +180,12 @@ impl ExactBridge {
         std::mem::take(&mut *self.ingested.lock())
     }
 
+    /// Leaving 3D: stop generating anything not yet started.
+    pub fn stop_generating(&self) {
+        self.session.cancel_pending();
+        self.requested.lock().clear();
+    }
+
     pub fn request_rect(&self, cx0: i32, cz0: i32, cx1: i32, cz1: i32) {
         let mut req = self.requested.lock();
         let mut missing = false;

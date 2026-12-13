@@ -57,6 +57,8 @@ pub struct SessionReport {
 enum Cmd {
     Area(String, i32, i32, i32, i32),
     Stop,
+    /// Drop all queued (not yet started) chunk work.
+    Clear,
 }
 
 struct Shared {
@@ -117,6 +119,7 @@ impl ExactSession {
             rx,
             pending: VecDeque::new(),
             stop: false,
+            clear: false,
             t0: Instant::now(),
             proc: None,
         };
@@ -187,6 +190,11 @@ impl ExactSession {
     }
 
     /// Stop the server (graceful `stop`, killed after a timeout) and wait for the worker.
+    /// Stop generating: drop every queued chunk (batches already running finish).
+    pub fn cancel_pending(&self) {
+        let _ = self.tx.send(Cmd::Clear);
+    }
+
     pub fn stop(&self) {
         let _ = self.tx.send(Cmd::Stop);
         if let Some(h) = self.worker.lock().unwrap().take() {
@@ -223,6 +231,7 @@ struct Worker {
     rx: Receiver<Cmd>,
     pending: VecDeque<(String, i32, i32, i32, i32)>,
     stop: bool,
+    clear: bool,
     t0: Instant,
     proc: Option<Proc>,
 }
@@ -280,6 +289,10 @@ impl Worker {
         loop {
             match self.rx.try_recv() {
                 Ok(Cmd::Area(dim, a, b, c, d)) => self.pending.push_back((dim, a, b, c, d)),
+                Ok(Cmd::Clear) => {
+                    self.pending.clear();
+                    self.clear = true;
+                }
                 Ok(Cmd::Stop) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.stop = true;
                     return true;
@@ -787,6 +800,15 @@ impl Worker {
             if self.pump_cmds() {
                 return Ok(());
             }
+            if std::mem::take(&mut self.clear) {
+                for chunks in queued.values() {
+                    for &(x, z) in chunks {
+                        seen.retain(|k| !(k.1 == x && k.2 == z));
+                    }
+                }
+                queued.clear();
+                total = done + inflight.iter().map(|g| g.chunks.len()).sum::<usize>();
+            }
             // Absorb new requests; the newest one becomes the focus.
             while let Some((dim, x0, z0, x1, z1)) = self.pending.pop_front() {
                 focus = (dim.clone(), (x0 + x1) as f64 / 2.0, (z0 + z1) as f64 / 2.0);
@@ -842,6 +864,7 @@ impl Worker {
                 // Idle: wait for the next request.
                 match self.rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(Cmd::Area(dim, a, b, c, d)) => self.pending.push_back((dim, a, b, c, d)),
+                    Ok(Cmd::Clear) => self.pending.clear(),
                     Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
                         self.stop = true;
                         return Ok(());
@@ -917,7 +940,7 @@ impl Worker {
                 inflight.into_iter().partition(|g| g.loaded.len() == g.chunks.len() || stalled);
             inflight = rest;
             if complete.is_empty() {
-                std::thread::sleep(Duration::from_millis(if after == before { 250 } else { 60 }));
+                std::thread::sleep(Duration::from_millis(if after == before { 80 } else { 20 }));
                 continue;
             }
             self.save_all()?;
