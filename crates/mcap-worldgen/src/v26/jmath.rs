@@ -3,15 +3,18 @@
 //! Rust's `f32::max`/`min` ignore NaN and treat signed zeros loosely; Java's do not, so
 //! the density-function code uses these helpers wherever the game calls `Math.max` etc.
 
-#[inline]
+/// `(int)Math.floor(v)`: saturating, NaN -> 0. Avoids the libm `floor` call on baseline
+/// x86-64 (no SSE4.1 `roundsd`) while staying exact.
+#[inline(always)]
 pub fn floor_f64(v: f64) -> i32 {
-    // (int)Math.floor(v): saturating, NaN -> 0 (Rust `as` has identical semantics).
-    v.floor() as i32
+    let i = v as i32; // truncation toward zero, saturating, NaN -> 0
+    if (i as f64) > v && i != i32::MIN { i - 1 } else { i }
 }
 
-#[inline]
+#[inline(always)]
 pub fn floor_f32(v: f32) -> i32 {
-    v.floor() as i32
+    let i = v as i32;
+    if (i as f32) > v && i != i32::MIN { i - 1 } else { i }
 }
 
 #[inline]

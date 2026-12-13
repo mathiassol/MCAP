@@ -58,6 +58,8 @@ struct RuleCtx<'a> {
     noise2d: Vec<(usize, f64)>,
     v263: bool,
     biome_const: Vec<Option<u8>>,
+    /// Heights-only mode: solids become stone, rules are not evaluated.
+    skip_rules: bool,
 }
 
 impl<'a> RuleCtx<'a> {
@@ -259,9 +261,9 @@ impl<'a> RuleCtx<'a> {
 
 impl Gen26 {
     /// Full terrain for one chunk (the 26.x `buildTerrain` step), into `col`.
-    pub(super) fn build_terrain(&self, c: &mut Ctx, col: &mut ChunkColumn, biomes: &ChunkBiomes, level: GenLevel) {
-        let min_y = self.min_y;
-        let h = self.height as i32;
+    pub(super) fn build_terrain(&self, c: &mut Ctx, col: &mut ChunkColumn, biomes: &ChunkBiomes, level: GenLevel, heights_only: bool) {
+        let min_y = self.tmin;
+        let h = self.theight;
         let vol = Vol::unit(16, h, 16, col.cx << 4, min_y, col.cz << 4);
         let mut tm = super::prof::start();
         let mut aq = self.aquifer.as_ref().map(|s| Aquifer::new(c, s, self.aquifer_random, &vol, self.picker));
@@ -331,8 +333,9 @@ impl Gen26 {
             noise2d: Vec::new(),
             v263: false,
             biome_const: vec![None; self.materials.biome_cond_count],
+            skip_rules: heights_only,
         };
-        if surface {
+        if surface && !heights_only {
             // OreVeinRule.compile -> getDensitiesInChunk(..., prefill = true)
             for g in &self.materials.getters {
                 if g.prefill {
@@ -386,7 +389,7 @@ impl Gen26 {
                     continue;
                 }
                 let initial_height = min_y + column.top + 1;
-                let surface_biome = biomes.get(bx, initial_height.clamp(min_y, min_y + h - 1), bz);
+                let surface_biome = biomes.get(bx, initial_height.clamp(self.min_y, self.min_y + self.height as i32 - 1), bz);
                 if surface_biome == self.ids.eroded_badlands {
                     self.extend_eroded_badlands(&mut column, bx, bz);
                 }
@@ -403,16 +406,16 @@ impl Gen26 {
 
     /// 26.3 `buildTerrain`: `doFill` (default block + fluids), then `MaterialSystem.buildSurface`
     /// over the filled chunk (1.21-style surface pass with a live WORLD_SURFACE_WG heightmap).
-    pub(super) fn build_terrain_263(&self, c: &mut Ctx, col: &mut ChunkColumn, biomes: &ChunkBiomes, level: GenLevel) {
-        let min_y = self.min_y;
-        let h = self.height as i32;
-        let max_y = min_y + h - 1;
+    pub(super) fn build_terrain_263(&self, c: &mut Ctx, col: &mut ChunkColumn, biomes: &ChunkBiomes, level: GenLevel, heights_only: bool) {
+        let min_y = self.tmin;
+        let h = self.theight;
+        let max_y = self.min_y + self.height as i32 - 1;
         let vol = Vol::unit(16, h, 16, col.cx << 4, min_y, col.cz << 4);
         let mut aq = self.aquifer.as_ref().map(|s| Aquifer::new(c, s, self.aquifer_random, &vol, self.picker));
         let mut density = c.take(vol.size());
         self.final_density.volume(c, &mut density, &vol);
         // WORLD_SURFACE_WG: first y above the top non-air block (min_y when empty).
-        let mut hm = [min_y; 256];
+        let mut hm = [self.min_y; 256];
         for z in 0..16 {
             let bz = vol.bz(z);
             for x in 0..16 {
@@ -446,7 +449,7 @@ impl Gen26 {
                 top_section = i as i32;
             }
         }
-        let max_block_y = min_y + top_section * 16 + 15;
+        let max_block_y = self.min_y + top_section * 16 + 15;
         let exp3d = Vol::unit(16, (max_block_y - min_y + 1).max(1), 16, vol.mx, min_y, vol.mz);
         let exp2d = Vol::new(16, 1, 16, vol.mx, 0, vol.mz, 1, 1, 1);
         let mut rc = RuleCtx {
@@ -472,10 +475,11 @@ impl Gen26 {
             noise2d: Vec::new(),
             v263: true,
             biome_const: vec![None; self.materials.biome_cond_count],
+            skip_rules: heights_only,
         };
         // 26.3 prefills every prefilled getter over the full 3D volume.
         for g in &self.materials.getters {
-            if g.prefill {
+            if g.prefill && !heights_only {
                 let mut b = vec![0.0; exp3d.size()];
                 g.sampler.volume(c, &mut b, &exp3d);
                 rc.prefill.push(Some((exp3d, b)));
@@ -502,7 +506,7 @@ impl Gen26 {
                 let mut stone_above = 0;
                 let mut water = i32::MIN;
                 let mut next_ceiling = i32::MAX;
-                let end_y = min_y;
+                let end_y = self.min_y;
                 let mut y = height;
                 while y >= end_y {
                     let old = col.get(lx, y, lz);
@@ -528,7 +532,7 @@ impl Gen26 {
                         stone_above += 1;
                         let below = y - next_ceiling + 1;
                         rc.update_y(stone_above, below, water, y);
-                        if y >= min_y && y <= max_y {
+                        if y >= self.min_y && y <= max_y && !rc.skip_rules {
                             if let Some(b) = rc.apply(c, &self.materials.rule) {
                                 col.set(lx, y, lz, b);
                                 if !block::is_air(b) {
@@ -599,8 +603,8 @@ impl Gen26 {
     fn fill_column(&self, c: &mut Ctx, rc: &mut RuleCtx, col: &mut ChunkColumn, column: &Column, bx: i32, bz: i32) {
         let lx = (bx & 15) as usize;
         let lz = (bz & 15) as usize;
-        let min_y = self.min_y;
-        let max_gen_y = min_y + self.height as i32 - 1;
+        let min_y = self.tmin;
+        let max_gen_y = self.min_y + self.height as i32 - 1;
         rc.update_xz(bx, bz, column.grad_x, column.grad_z);
         let mut solid_above = 0;
         let mut fluid_height = i32::MIN;
@@ -608,7 +612,7 @@ impl Gen26 {
         let mut y = column.top;
         while y >= 0 {
             let by = min_y + y;
-            let in_range = by >= min_y && by <= max_gen_y;
+            let in_range = by >= self.min_y && by <= max_gen_y;
             match column.blocks[y as usize] {
                 Some(b) if block::is_air(b) => {
                     solid_above = 0;
@@ -630,7 +634,9 @@ impl Gen26 {
                     if in_range {
                         let below = y - next_ceiling + 1;
                         rc.update_y(solid_above, below, fluid_height, by);
-                        if let Some(b) = rc.apply(c, &self.materials.rule) {
+                        if rc.skip_rules {
+                            col.set(lx, by, lz, block::STONE);
+                        } else if let Some(b) = rc.apply(c, &self.materials.rule) {
                             col.set(lx, by, lz, b);
                         }
                     }
@@ -650,15 +656,15 @@ impl Gen26 {
         }
         let floor = (m.badlands_pillar_roof.get(bx as f64 * 0.75, 0.0, bz as f64 * 0.75) as f64 * 1.5).abs();
         let top = 64.0 + (buffer * buffer * 2.5).min((floor * 50.0).ceil() + 24.0);
-        let max_block_y = self.min_y + column.blocks.len() as i32 - 1;
+        let max_block_y = self.tmin + column.blocks.len() as i32 - 1;
         let start = floor_f64(top).min(max_block_y);
-        if self.min_y + column.top + 1 <= start {
+        if self.tmin + column.top + 1 <= start {
             let get = |col: &Column, y: i32| -> Option<BlockId> {
-                let i = y - self.min_y;
+                let i = y - self.tmin;
                 if i >= 0 && (i as usize) < col.blocks.len() { col.blocks[i as usize] } else { AIR }
             };
             let mut y = start;
-            while y >= self.min_y {
+            while y >= self.tmin {
                 match get(column, y) {
                     None => break,
                     Some(b) if b == block::WATER => return,
@@ -667,8 +673,8 @@ impl Gen26 {
                 y -= 1;
             }
             let mut y = start;
-            while y >= self.min_y && get(column, y) == AIR {
-                let i = (y - self.min_y) as usize;
+            while y >= self.tmin && get(column, y) == AIR {
+                let i = (y - self.tmin) as usize;
                 column.blocks[i] = None;
                 column.top = column.top.max(i as i32);
                 y -= 1;

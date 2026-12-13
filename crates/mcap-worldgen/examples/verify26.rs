@@ -166,12 +166,13 @@ fn main() {
     let full = arg("--full").unwrap_or_else(|| DEF_FULL.into());
     let max: usize = arg("--max").and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
     let dump = arg("--dump");
+    let dim = arg("--dim").unwrap_or_else(|| "minecraft:overworld".into());
 
     let mut pack = DataPack::new();
     pack.add_zip(Path::new(&jar)).expect("load jar");
     let pack = Arc::new(pack);
     let t0 = Instant::now();
-    let g = Gen26::new(pack, seed, "minecraft:overworld").expect("create generator");
+    let g = Gen26::new(pack, seed, &dim).expect("create generator");
     println!("generator built in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
 
     if let Some(list) = arg("--find") {
@@ -221,7 +222,7 @@ fn main() {
     }
 
     // ---------------------------------------------------------------- perf
-    {
+    if args.iter().all(|a| a != "--noperf") {
         let n = 20000;
         let t = Instant::now();
         let mut acc = 0u32;
@@ -246,6 +247,11 @@ fn main() {
         let st = mcap_worldgen::v26::prof::take();
         let s: Vec<String> = st.iter().map(|(n, ns)| format!("{n} {:.2}", *ns as f64 / 40.0 / 1e6)).collect();
         println!("stages (ms/chunk): {}", s.join(", "));
+        let pc = &mcap_worldgen::v26::noise::PCOUNT;
+        println!(
+            "perlin evals/chunk: volume {}",
+            pc[0].swap(0, std::sync::atomic::Ordering::Relaxed) / 40
+        );
         for lvl in [GenLevel::Biomes, GenLevel::Noise, GenLevel::Surface] {
             let t = Instant::now();
             for i in 0..40 {
@@ -271,12 +277,23 @@ fn main() {
     let mut per_chunk: Vec<(i32, i32, u64)> = Vec::new();
     let mut gen_time = 0.0;
     let mut nonair_ref = 0u64;
+    let (mut hm_checked, mut hm_bad, mut hm_time) = (0u32, 0u32, 0f64);
+    let (mut h_err, mut h_n, mut h_max) = (0f64, 0u64, 0f64);
     let mut nonair_gen = 0u64;
     for rc in &chunks {
         let t = Instant::now();
         let col = g.generate_chunk(rc.cx, rc.cz, GenLevel::Surface);
         gen_time += t.elapsed().as_secs_f64();
         let bb = g.block_biomes(rc.cx, rc.cz);
+        if hm_checked < 150 {
+            let t = Instant::now();
+            let hm = g.chunk_heights(rc.cx, rc.cz);
+            hm_time += t.elapsed().as_secs_f64();
+            hm_checked += 1;
+            if hm != col.heightmap {
+                hm_bad += 1;
+            }
+        }
         let mut bad = 0u64;
         nonair_ref += rc.blocks.iter().filter(|b| !block::is_air(**b)).count() as u64;
         for (i, &e) in rc.blocks.iter().enumerate() {
@@ -314,6 +331,27 @@ fn main() {
             }
         }
         per_chunk.push((rc.cx, rc.cz, bad));
+        // approx_heights vs the real top of the terrain (ignoring fluids).
+        let mut hs = vec![0f32; 256];
+        g.approx_heights(rc.cx << 4, rc.cz << 4, 16, 16, 1, &mut hs);
+        for z in 0..16usize {
+            for x in 0..16usize {
+                let mut top = rc.min_y - 1;
+                for y in (0..rc.blocks.len() / 256).rev() {
+                    let b = rc.blocks[y * 256 + z * 16 + x];
+                    if !block::is_air(b) && b != block::WATER && b != block::LAVA {
+                        top = rc.min_y + y as i32;
+                        break;
+                    }
+                }
+                let e = (hs[z * 16 + x] - (top + 1) as f32).abs() as f64;
+                h_err += e;
+                h_n += 1;
+                if e > h_max {
+                    h_max = e;
+                }
+            }
+        }
     }
     let n = chunks.len().max(1) as f64;
     println!(
@@ -324,6 +362,8 @@ fn main() {
         ticks
     );
     println!("non-air blocks: reference {nonair_ref}, generated {nonair_gen}");
+    println!("chunk_heights: {hm_bad}/{hm_checked} differ from generate_chunk heightmap, {:.2} ms/chunk", hm_time * 1e3 / hm_checked.max(1) as f64);
+    println!("approx_heights vs real solid surface: mean abs error {:.2} blocks, max {:.0}", h_err / h_n.max(1) as f64, h_max);
     println!("block-biomes (bare): {:.5}% ({} / {})", 100.0 * bio_ok as f64 / bio_total.max(1) as f64, bio_ok, bio_total);
     println!("generate_chunk(Surface): {:.2} ms/chunk (single thread, incl. biomes)", gen_time * 1e3 / n);
     let mut pv: Vec<_> = pairs.into_iter().collect();

@@ -27,6 +27,9 @@ const GRAD: [[i32; 3]; 16] = [
     [0, -1, -1],
 ];
 
+/// Debug counters: [volume perlin points, scalar perlin calls].
+pub static PCOUNT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 const HALF_ROUND_OFF: f64 = 16777215.999999998; // Math.nextDown(1.6777216E7)
 
 #[inline]
@@ -225,6 +228,9 @@ impl Gradient {
 
     /// `PerlinNoise.addToVolume` / `SmearedPerlinNoise.addToVolume` (fudge = None for plain).
     fn add_to_volume(&self, fudge: Option<f64>, buf: &mut [f32], vol: &Vol, xz: f64, ys: f64, amp: f32) {
+        if super::prof::enabled() {
+            PCOUNT[0].fetch_add(vol.size() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
         let mut idx = 0usize;
         let (mut d000, mut d100, mut d010, mut d110, mut d001, mut d101, mut d011, mut d111) =
             (0f32, 0f32, 0f32, 0f32, 0f32, 0f32, 0f32, 0f32);

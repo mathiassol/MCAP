@@ -61,11 +61,11 @@ impl NoiseRegistry {
         }
         let def = self.def(name);
         let noise = match name {
-            "minecraft:temperature_nether" => {
+            "minecraft:nether/temperature" => {
                 let mut r = AnyRandom::Legacy(LegacyRandom::new(self.seed));
                 def.create_legacy_nether(&mut r)
             }
-            "minecraft:vegetation_nether" => {
+            "minecraft:nether/vegetation" => {
                 let mut r = AnyRandom::Legacy(LegacyRandom::new(self.seed.wrapping_add(1)));
                 def.create_legacy_nether(&mut r)
             }
@@ -310,6 +310,10 @@ impl Compiler {
                     S::Round(*op, ci, cm)
                 }
             }
+            // `x + beardifier`: our beardifier is always empty (0); `x + 0` differs from `x`
+            // only for -0, which no consumer (density sign tests, aquifer barriers) can see.
+            Binary(BinOp::Add, l, r) if matches!(&**r, Beardifier) => return self.compile(l),
+            Binary(BinOp::Add, l, r) if matches!(&**l, Beardifier) => return self.compile(r),
             Binary(op, l, r) => {
                 let cl = self.compile(l);
                 let cr = self.compile(r);

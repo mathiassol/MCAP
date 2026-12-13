@@ -152,11 +152,16 @@ impl Ctx {
     pub fn new(caching: bool) -> Ctx {
         Ctx { caching, cells: Vec::new(), pool: Vec::new() }
     }
+    /// A scratch buffer of length `n` with unspecified contents (like the game's pooled
+    /// `ScopedDensityBuffer`): every consumer overwrites it completely.
     #[inline]
     pub fn take(&mut self, n: usize) -> Vec<f32> {
         let mut v = self.pool.pop().unwrap_or_default();
-        v.clear();
-        v.resize(n, 0.0);
+        if v.len() >= n {
+            v.truncate(n);
+        } else {
+            v.resize(n, 0.0);
+        }
         v
     }
     #[inline]
@@ -538,6 +543,7 @@ impl S {
             ShiftB { n } => {
                 let tv = Vol::new(v.sz, v.sx, 1, v.mz, v.mx, 0, v.tz, v.tx, 1);
                 let mut tb = c.take(tv.size());
+                tb.fill(0.0);
                 n.add_to_volume(&mut tb, &tv, 0.25, 0.25, 4.0);
                 for ix in 0..v.sx {
                     for iz in 0..v.sz {
@@ -1190,7 +1196,9 @@ impl UpscaleS {
         let mut cb = c.take(cv.size());
         self.input.volume(c, &mut cb, &cv);
         let up = self.cache.get(x.mode, y.mode, z.mode, x.cell_size, y.cell_size, z.cell_size);
+        let mut tm = super::prof::start();
         up.do_upscale(x, y, z, out, v, &cb, &cv);
+        tm.lap(7);
         c.give(cb);
     }
 }

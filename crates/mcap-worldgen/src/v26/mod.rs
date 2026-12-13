@@ -13,7 +13,7 @@ mod interp26_3;
 mod interval;
 mod jmath;
 mod material;
-mod noise;
+pub mod noise;
 pub mod prof;
 mod sampler;
 mod terrain;
@@ -58,8 +58,9 @@ pub struct Gen26 {
     info: GenInfo,
     pub(crate) min_y: i32,
     pub(crate) height: u32,
-    noise_min_y: i32,
-    noise_height: i32,
+    /// Terrain volume: noise settings clamped to the level (`clampToHeightAccessor`).
+    pub(crate) tmin: i32,
+    pub(crate) theight: i32,
     final_density: Sp,
     climate: ClimateSamplers,
     climate_y_dep: [bool; 6],
@@ -285,6 +286,18 @@ impl WorldGenerator for Gen26 {
     }
 
     fn generate_chunk(&self, cx: i32, cz: i32, level: GenLevel) -> ChunkColumn {
+        self.generate(cx, cz, level, false)
+    }
+
+    /// Exact WORLD_SURFACE heights: material rules never turn air/fluid into anything, so
+    /// only the noise stage and the surface extensions (badlands pillars, icebergs) matter.
+    fn chunk_heights(&self, cx: i32, cz: i32) -> [i16; 256] {
+        self.generate(cx, cz, GenLevel::Surface, true).heightmap
+    }
+}
+
+impl Gen26 {
+    fn generate(&self, cx: i32, cz: i32, level: GenLevel, heights_only: bool) -> ChunkColumn {
         let mut col = ChunkColumn::new(cx, cz, self.min_y, self.height, level.min(GenLevel::Surface));
         let mut c = Ctx::new(true);
         let mut tm = prof::start();
@@ -296,9 +309,9 @@ impl WorldGenerator for Gen26 {
         tm.lap(0);
         if level >= GenLevel::Noise {
             if self.flavor.v26_4 {
-                self.build_terrain(&mut c, &mut col, &cb, level);
+                self.build_terrain(&mut c, &mut col, &cb, level, heights_only);
             } else {
-                self.build_terrain_263(&mut c, &mut col, &cb, level);
+                self.build_terrain_263(&mut c, &mut col, &cb, level, heights_only);
             }
         }
         for s in &mut col.sections {
@@ -484,8 +497,8 @@ impl Gen26 {
             info,
             min_y: lvl_min,
             height: lvl_h as u32,
-            noise_min_y,
-            noise_height,
+            tmin: noise_min_y.max(lvl_min),
+            theight: (noise_min_y + noise_height).min(lvl_min + lvl_h) - noise_min_y.max(lvl_min),
             final_density,
             climate,
             climate_y_dep,
