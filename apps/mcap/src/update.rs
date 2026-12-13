@@ -102,7 +102,8 @@ impl Updater {
 fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     Frame::new().fill(RAISED).corner_radius(8).stroke(Stroke::new(1.0, BORDER)).inner_margin(10).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        add(ui);
+        // The sidebar footer is laid out bottom-up; keep card contents top-down.
+        ui.with_layout(egui::Layout::top_down(egui::Align::Min), add);
     });
     ui.add_space(6.0);
 }
