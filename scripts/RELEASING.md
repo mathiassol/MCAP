@@ -1,4 +1,14 @@
-# Releasing MCAP
+# Releasing
+
+Releases are built and published from a dev machine (no CI round-trip):
+
+```powershell
+pwsh scripts/release.ps1 -Bump   # bump patch version, commit, build, tag, publish
+pwsh scripts/release.ps1         # publish the version currently in Cargo.toml
+```
+
+Requires `gh` (authenticated) and the Rust MSVC toolchain. CI (`.github/workflows/ci.yml`) is manual-only.
+
 
 ## Release asset contract
 

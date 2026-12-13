@@ -1,9 +1,8 @@
 name: CI
 
+# Manual only: releases are built and published locally with scripts/release.ps1.
 on:
-  push:
-    branches: ["**"]
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
