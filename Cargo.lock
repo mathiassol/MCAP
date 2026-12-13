@@ -1987,7 +1987,6 @@ name = "mcap-worldgen"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "mcap-anvil",
  "mcap-core",
  "md-5",
  "rayon",
