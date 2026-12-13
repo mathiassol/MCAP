@@ -174,42 +174,96 @@ fn build(mut children: Vec<Node>, per: usize) -> Node {
     Node::Sub { space, children: built }
 }
 
-impl Node {
-    fn search<'a>(&'a self, t: &[i64; 7], cand: Option<&'a Node>, plus_one: bool) -> &'a Node {
-        match self {
-            Node::Leaf { .. } => self,
-            Node::Sub { children, .. } => {
-                let mut min_d = match cand {
-                    None => i64::MAX,
-                    Some(c) => c.distance(t, plus_one),
-                };
-                let mut closest = cand;
-                for child in children {
-                    let cd = child.distance(t, plus_one);
-                    if min_d > cd {
-                        let leaf = child.search(t, closest, plus_one);
-                        let ld = if std::ptr::eq(child, leaf) { cd } else { leaf.distance(t, plus_one) };
-                        if min_d > ld {
-                            min_d = ld;
-                            closest = Some(leaf);
-                        }
-                    }
-                }
-                closest.unwrap()
-            }
+/// Flattened R-tree node: children of a subtree are stored contiguously.
+#[derive(Clone)]
+struct Flat {
+    min: [i32; 7],
+    /// Max with the 26.4 "+1" folded in (above-distance = t - max_e).
+    max_e: [i32; 7],
+    first: u32,
+    count: u32,
+    value: BiomeId,
+}
+
+impl Flat {
+    #[inline(always)]
+    fn distance(&self, t: &[i64; 7]) -> i64 {
+        let mut d = 0i64;
+        for i in 0..7 {
+            let ti = t[i];
+            let above = ti - self.max_e[i] as i64;
+            let v = if above > 0 { above } else { (self.min[i] as i64 - ti).max(0) };
+            d += v * v;
         }
+        d
     }
 }
 
-/// Opaque R-tree search candidate (last leaf found).
-#[derive(Copy, Clone)]
-pub struct Cand<'a>(&'a Node);
+fn flatten(root: &Node, plus_one: bool) -> Vec<Flat> {
+    fn mk(n: &Node, plus_one: bool) -> Flat {
+        let s = n.space();
+        let mut f = Flat { min: [0; 7], max_e: [0; 7], first: 0, count: 0, value: biome::UNKNOWN };
+        for i in 0..7 {
+            f.min[i] = s[i].min as i32;
+            f.max_e[i] = (s[i].max - if plus_one { 1 } else { 0 }) as i32;
+        }
+        if let Node::Leaf { value, .. } = n {
+            f.value = *value;
+        }
+        f
+    }
+    let mut out = vec![mk(root, plus_one)];
+    let mut queue: Vec<(usize, &Node)> = vec![(0, root)];
+    while let Some((idx, n)) = queue.pop() {
+        if let Node::Sub { children, .. } = n {
+            let first = out.len();
+            for c in children {
+                out.push(mk(c, plus_one));
+            }
+            out[idx].first = first as u32;
+            out[idx].count = children.len() as u32;
+            for (k, c) in children.iter().enumerate() {
+                queue.push((first + k, c));
+            }
+        }
+    }
+    out
+}
+
+/// Opaque R-tree search candidate (index of the last leaf found).
+pub type Cand = u32;
 
 /// `Climate.ParameterList` with its R-tree.
 pub struct ParameterList {
-    root: Node,
+    nodes: Vec<Flat>,
     pub values: Vec<BiomeId>,
-    plus_one: bool,
+}
+
+impl ParameterList {
+    /// `RTree.SubTree.search` on the flat tree.
+    fn search(&self, n: u32, t: &[i64; 7], cand: Option<u32>) -> u32 {
+        let node = &self.nodes[n as usize];
+        if node.count == 0 {
+            return n;
+        }
+        let mut min_d = match cand {
+            None => i64::MAX,
+            Some(c) => self.nodes[c as usize].distance(t),
+        };
+        let mut closest = cand;
+        for ci in node.first..node.first + node.count {
+            let cd = self.nodes[ci as usize].distance(t);
+            if min_d > cd {
+                let leaf = self.search(ci, t, closest);
+                let ld = if leaf == ci { cd } else { self.nodes[leaf as usize].distance(t) };
+                if min_d > ld {
+                    min_d = ld;
+                    closest = Some(leaf);
+                }
+            }
+        }
+        closest.unwrap()
+    }
 }
 
 impl ParameterList {
@@ -223,7 +277,7 @@ impl ParameterList {
         }
         let leaves: Vec<Node> = entries.into_iter().map(|(p, v)| Node::Leaf { space: p.p, value: v }).collect();
         let root = build(leaves, 19);
-        ParameterList { root, values, plus_one }
+        ParameterList { nodes: flatten(&root, plus_one), values }
     }
 
     #[inline]
@@ -234,27 +288,18 @@ impl ParameterList {
     /// Search with the game's warm-start candidate (`RTree.lastResult`): the previous
     /// result is tried first and wins exact distance ties.
     #[inline]
-    pub fn find_warm<'a>(&'a self, t: &[i64; 6], last: &mut Option<Cand<'a>>) -> BiomeId {
+    pub fn find_warm(&self, t: &[i64; 6], last: &mut Option<Cand>) -> BiomeId {
         let tt = [t[0], t[1], t[2], t[3], t[4], t[5], 0];
-        let leaf = self.root.search(&tt, last.map(|c| c.0), self.plus_one);
-        *last = Some(Cand(leaf));
-        match leaf {
-            Node::Leaf { value, .. } => *value,
-            _ => biome::UNKNOWN,
-        }
+        let leaf = self.search(0, &tt, *last);
+        *last = Some(leaf);
+        self.nodes[leaf as usize].value
     }
 
     /// All leaves ranked by distance (debugging ties).
     pub fn ranked(&self, t: &[i64; 6]) -> Vec<(i64, BiomeId)> {
         let tt = [t[0], t[1], t[2], t[3], t[4], t[5], 0];
-        let mut out = Vec::new();
-        fn walk(n: &Node, t: &[i64; 7], p: bool, out: &mut Vec<(i64, BiomeId)>) {
-            match n {
-                Node::Leaf { value, .. } => out.push((n.distance(t, p), *value)),
-                Node::Sub { children, .. } => children.iter().for_each(|c| walk(c, t, p, out)),
-            }
-        }
-        walk(&self.root, &tt, self.plus_one, &mut out);
+        let mut out: Vec<(i64, BiomeId)> =
+            self.nodes.iter().filter(|n| n.count == 0).map(|n| (n.distance(&tt), n.value)).collect();
         out.sort_by_key(|x| x.0);
         out
     }

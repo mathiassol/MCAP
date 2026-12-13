@@ -39,11 +39,11 @@ impl Source {
     }
 
     /// Noise biome at quart coordinates via the scalar path.
-    pub fn at(&self, cs: &ClimateSamplers, c: &mut Ctx, qx: i32, qy: i32, qz: i32) -> BiomeId {
+    pub fn at(&self, cs: &ClimateSamplers, c: &mut Ctx, last: &mut Option<super::climate::Cand>, qx: i32, qy: i32, qz: i32) -> BiomeId {
         match self {
             Source::MultiNoise(p) => {
                 let t = cs.target(c, qx << 2, qy << 2, qz << 2);
-                p.find(&t)
+                p.find_warm(&t, last)
             }
             Source::Fixed(b) => *b,
             Source::TheEnd { end, highlands, midlands, islands, barrens } => {
@@ -143,7 +143,7 @@ impl Source {
                     bufs.push(b);
                 }
                 out.resize(n, biome::UNKNOWN);
-                let mut last: Option<([i64; 6], BiomeId)> = None;
+                let mut cand = None;
                 for i in 0..n {
                     let t = [
                         quantize(bufs[0][i]),
@@ -153,12 +153,7 @@ impl Source {
                         quantize(bufs[4][i]),
                         quantize(bufs[5][i]),
                     ];
-                    let b = match last {
-                        Some((lt, lb)) if lt == t => lb,
-                        _ => p.find(&t),
-                    };
-                    last = Some((t, b));
-                    out[i] = b;
+                    out[i] = p.find_warm(&t, &mut cand);
                 }
                 for b in bufs {
                     c.give(b);
@@ -169,7 +164,7 @@ impl Source {
                 for x in 0..nx {
                     for z in 0..nz {
                         for y in 0..ny {
-                            out[v.idx(x, y, z)] = self.at(cs, c, qx0 + x, qy0 + y, qz0 + z);
+                            out[v.idx(x, y, z)] = self.at(cs, c, &mut None, qx0 + x, qy0 + y, qz0 + z);
                         }
                     }
                 }
@@ -222,14 +217,18 @@ pub struct ChunkBiomes {
     pub ysize: i32,
     pub noise: Vec<BiomeId>,
     fid: Vec<[f64; 3]>,
+    zoom_seed: i64,
     /// Noise biomes of the chunk itself (`4 x qh x 4`, index `(qy*4+qz)*4+qx`).
     pub own: Vec<BiomeId>,
+    /// `possibleBiomes` for biome-condition short-circuits.
+    pub possible: Vec<BiomeId>,
+    uniform: Vec<bool>,
 }
 
 impl ChunkBiomes {
     /// `grid` holds noise biomes for quarts `[min_qx..min_qx+6) x [chunk_min_qy..+qh) x [..6)`
     /// in `Vol` layout (6 x qh x 6).
-    pub fn new(zoom_seed: i64, cx: i32, cz: i32, chunk_min_qy: i32, qh: i32, grid: &[BiomeId]) -> ChunkBiomes {
+    pub fn new(zoom_seed: i64, cx: i32, cz: i32, chunk_min_qy: i32, qh: i32, grid: &[BiomeId], own_only: bool) -> ChunkBiomes {
         let min_qx = (cx << 2) - 1;
         let min_qz = (cz << 2) - 1;
         let min_qy = chunk_min_qy - 1;
@@ -256,12 +255,81 @@ impl ChunkBiomes {
                 }
             }
         }
-        ChunkBiomes { min_qx, min_qy, min_qz, ysize, noise, fid, own }
+        let mut possible: Vec<BiomeId> = Vec::new();
+        for b in if own_only { &own } else { &noise } {
+            if !possible.contains(b) {
+                possible.push(*b);
+            }
+        }
+        // Uniform 2x2x2 neighbourhoods (zoom result independent of fiddles).
+        let mut uniform = vec![false; n];
+        for x in 0..5 {
+            for z in 0..5 {
+                for y in 0..ysize - 1 {
+                    let i = |x: i32, y: i32, z: i32| ((x * 6 + z) * ysize + y) as usize;
+                    let b0 = noise[i(x, y, z)];
+                    uniform[i(x, y, z)] = b0 == noise[i(x, y, z + 1)]
+                        && b0 == noise[i(x, y + 1, z)]
+                        && b0 == noise[i(x, y + 1, z + 1)]
+                        && b0 == noise[i(x + 1, y, z)]
+                        && b0 == noise[i(x + 1, y, z + 1)]
+                        && b0 == noise[i(x + 1, y + 1, z)]
+                        && b0 == noise[i(x + 1, y + 1, z + 1)];
+                }
+            }
+        }
+        ChunkBiomes { min_qx, min_qy, min_qz, ysize, noise, fid, zoom_seed, own, possible, uniform }
     }
 
     #[inline]
     fn index(&self, x: i32, y: i32, z: i32) -> usize {
         ((x * 6 + z) * self.ysize + y) as usize
+    }
+
+    /// Noise biome of the quart containing a block of this chunk (26.3 storage).
+    pub fn quart(&self, x: i32, y: i32, z: i32) -> BiomeId {
+        let qy = ((y >> 2) - self.min_qy).clamp(1, self.ysize - 2);
+        self.noise[self.index((x >> 2) - self.min_qx, qy, (z >> 2) - self.min_qz)]
+    }
+
+    /// `BiomeManager.getBiome` (26.3): same zoom, fiddled distance summed z + y + x.
+    pub fn get_manager(&self, x: i32, y: i32, z: i32) -> BiomeId {
+        let ax = x - 2;
+        let ay = y - 2;
+        let az = z - 2;
+        let px = (ax >> 2) - self.min_qx;
+        let py = (ay >> 2) - self.min_qy;
+        let pz = (az >> 2) - self.min_qz;
+        let fx = (ax & 3) as f64 / 4.0;
+        let fy = (ay & 3) as f64 / 4.0;
+        let fz = (az & 3) as f64 / 4.0;
+        let mut min_i = 0;
+        let mut min_d = f64::INFINITY;
+        for i in 0..8 {
+            let xe = i & 4 == 0;
+            let ye = i & 2 == 0;
+            let ze = i & 1 == 0;
+            let cx = if xe { px } else { px + 1 };
+            let cy = if ye { py } else { py + 1 };
+            let cz = if ze { pz } else { pz + 1 };
+            let dx = if xe { fx } else { fx - 1.0 };
+            let dy = if ye { fy } else { fy - 1.0 };
+            let dz = if ze { fz } else { fz - 1.0 };
+            // Fiddles use the unclamped corner; the biome lookup clamps y.
+            let f = fiddles(self.zoom_seed, self.min_qx + cx, self.min_qy + cy, self.min_qz + cz);
+            let a = dx + f[0];
+            let b = dy + f[1];
+            let c = dz + f[2];
+            let d = c * c + b * b + a * a;
+            if min_d > d {
+                min_i = i;
+                min_d = d;
+            }
+        }
+        let bx = if min_i & 4 == 0 { px } else { px + 1 };
+        let by = (if min_i & 2 == 0 { py } else { py + 1 }).clamp(1, self.ysize - 2);
+        let bz = if min_i & 1 == 0 { pz } else { pz + 1 };
+        self.noise[self.index(bx, by, bz)]
     }
 
     /// Per-block biome (world coordinates), `CachedChunkBiomeResolver.getBiome`.
@@ -273,16 +341,9 @@ impl ChunkBiomes {
         let py = (ay >> 2) - self.min_qy;
         let pz = (az >> 2) - self.min_qz;
         // Uniform 2x2x2 neighbourhood: no need for fiddles.
-        let b0 = self.noise[self.index(px, py, pz)];
-        if b0 == self.noise[self.index(px, py, pz + 1)]
-            && b0 == self.noise[self.index(px, py + 1, pz)]
-            && b0 == self.noise[self.index(px, py + 1, pz + 1)]
-            && b0 == self.noise[self.index(px + 1, py, pz)]
-            && b0 == self.noise[self.index(px + 1, py, pz + 1)]
-            && b0 == self.noise[self.index(px + 1, py + 1, pz)]
-            && b0 == self.noise[self.index(px + 1, py + 1, pz + 1)]
-        {
-            return b0;
+        let i0 = self.index(px, py, pz);
+        if self.uniform[i0] {
+            return self.noise[i0];
         }
         let fx = (ax & 3) as f64 / 4.0;
         let fy = (ay & 3) as f64 / 4.0;

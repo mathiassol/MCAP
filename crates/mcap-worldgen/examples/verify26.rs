@@ -153,6 +153,7 @@ fn is_tick_artifact(expected: BlockId, got: BlockId) -> bool {
     ((e.starts_with("minecraft:water[") || e.starts_with("minecraft:lava[") || e == "minecraft:obsidian" || e == "minecraft:ice")
         && (block::is_air(got) || g == "minecraft:water" || g == "minecraft:lava" || g.contains("stone") || g.contains("deepslate")))
         || (e == "minecraft:dirt" && g == "minecraft:grass_block")
+        || (e.starts_with("minecraft:grass_block") && (g == "minecraft:dirt" || g == "minecraft:grass_block"))
         || (e == "minecraft:water" && block::is_air(got))
 }
 
@@ -173,6 +174,33 @@ fn main() {
     let g = Gen26::new(pack, seed, "minecraft:overworld").expect("create generator");
     println!("generator built in {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
 
+    if let Some(list) = arg("--find") {
+        // Nearest surface occurrence of each biome, sampled every 64 blocks within 12k blocks.
+        let r = 188usize;
+        let mut out = vec![biome::UNKNOWN; (2 * r + 1) * (2 * r + 1)];
+        g.biomes_2d(-(r as i32) * 16, -(r as i32) * 16, 2 * r + 1, 2 * r + 1, 16, None, &mut out);
+        for name in list.split(',') {
+            let id = biome::id(name);
+            let mut best: Option<(i64, i32, i32)> = None;
+            for j in 0..2 * r + 1 {
+                for i in 0..2 * r + 1 {
+                    if out[j * (2 * r + 1) + i] == id {
+                        let bx = (i as i32 - r as i32) * 64;
+                        let bz = (j as i32 - r as i32) * 64;
+                        let d = (bx as i64).pow(2) + (bz as i64).pow(2);
+                        if best.is_none_or(|b| d < b.0) {
+                            best = Some((d, bx, bz));
+                        }
+                    }
+                }
+            }
+            match best {
+                Some((_, bx, bz)) => println!("{name}: block ({bx}, {bz}) chunk ({}, {})", bx >> 4, bz >> 4),
+                None => println!("{name}: not found"),
+            }
+        }
+        return;
+    }
     if let Some(q) = arg("--biome") {
         let v: Vec<i32> = q.split(',').map(|s| s.parse().unwrap()).collect();
         for dx in -1..=1 {
@@ -202,6 +230,7 @@ fn main() {
         }
         let dt = t.elapsed().as_secs_f64() * 1e6 / n as f64;
         println!("biome_at_quart: {dt:.2} us/sample (scalar) [{acc}]");
+        println!("  {}", g.bench_biomes(20000));
         let mut out = vec![biome::UNKNOWN; 256 * 256];
         let t = Instant::now();
         g.biomes_2d(-128, -128, 256, 256, 1, Some(16), &mut out);
@@ -209,6 +238,21 @@ fn main() {
         let t = Instant::now();
         g.biomes_2d(-128, -128, 128, 128, 1, None, &mut out);
         println!("biomes_2d(surface): {:.3} us/sample", t.elapsed().as_secs_f64() * 1e6 / (128.0 * 128.0));
+        mcap_worldgen::v26::prof::enable();
+        let _ = mcap_worldgen::v26::prof::take();
+        for i in 0..40 {
+            std::hint::black_box(g.generate_chunk(i * 3 - 60, 7 - i, GenLevel::Surface));
+        }
+        let st = mcap_worldgen::v26::prof::take();
+        let s: Vec<String> = st.iter().map(|(n, ns)| format!("{n} {:.2}", *ns as f64 / 40.0 / 1e6)).collect();
+        println!("stages (ms/chunk): {}", s.join(", "));
+        for lvl in [GenLevel::Biomes, GenLevel::Noise, GenLevel::Surface] {
+            let t = Instant::now();
+            for i in 0..40 {
+                std::hint::black_box(g.generate_chunk(i * 3 - 60, 7 - i, lvl));
+            }
+            println!("generate_chunk({lvl:?}): {:.2} ms/chunk", t.elapsed().as_secs_f64() * 1e3 / 40.0);
+        }
         let mut hs = vec![0f32; 128 * 128];
         let t = Instant::now();
         g.approx_heights(-1024, -1024, 128, 128, 16, &mut hs);

@@ -32,7 +32,8 @@ pub struct OreVein {
 
 pub enum Cond {
     Const(bool),
-    Biome(Vec<BiomeId>),
+    /// (index into the per-chunk constant table, biome set)
+    Biome(usize, Vec<BiomeId>),
     Noise { noise: Arc<Noise>, min: f64, max: f64, is3d: bool },
     VerticalGradient { random: AnyPositional, true_below: i32, false_above: i32 },
     YAbove { anchor: i32, mult: i32, add_stone: bool },
@@ -62,6 +63,7 @@ pub struct BiomeClimate {
 pub struct MaterialSystem {
     pub rule: Rule,
     pub getters: Vec<Getter>,
+    pub biome_cond_count: usize,
     pub sea_level: i32,
     pub clay_bands: [BlockId; 192],
     pub clay_offset: Arc<Noise>,
@@ -127,6 +129,7 @@ struct Parser<'a> {
     anchors: AnchorCtx,
     getters: Vec<Getter>,
     depth: usize,
+    biome_conds: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -228,7 +231,8 @@ impl<'a> Parser<'a> {
                     }
                     _ => {}
                 }
-                Cond::Biome(out)
+                self.biome_conds += 1;
+                Cond::Biome(self.biome_conds - 1, out)
             }
             "noise_threshold" => {
                 let name = v.get("noise").and_then(Value::as_str).unwrap_or("");
@@ -280,9 +284,10 @@ impl MaterialSystem {
         anchors: AnchorCtx,
         sea_level: i32,
     ) -> MaterialSystem {
-        let mut p = Parser { pack, comp, random, anchors, getters: Vec::new(), depth: 0 };
+        let mut p = Parser { pack, comp, random, anchors, getters: Vec::new(), depth: 0, biome_conds: 0 };
         let r = p.rule(rule);
         let getters = std::mem::take(&mut p.getters);
+        let biome_cond_count = p.biome_conds;
         let n = |name: &str| comp.noises.instance(name);
         let mut bands_rng = random.from_hash_of("minecraft:clay_bands");
         let clay_bands = generate_bands(&mut bands_rng);
@@ -301,6 +306,7 @@ impl MaterialSystem {
         MaterialSystem {
             rule: r,
             getters,
+            biome_cond_count,
             sea_level,
             clay_bands,
             clay_offset: n("minecraft:clay_bands_offset"),

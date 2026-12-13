@@ -14,6 +14,7 @@ mod interval;
 mod jmath;
 mod material;
 mod noise;
+pub mod prof;
 mod sampler;
 mod terrain;
 mod upscale;
@@ -73,17 +74,26 @@ pub struct Gen26 {
     ore_random: AnyPositional,
     ids: Ids,
     probe: Option<SurfaceProbe>,
+    flavor: Flavor,
+    default_block: mcap_core::BlockId,
 }
 
 static NEXT_UID: AtomicU64 = AtomicU64::new(1);
 
+/// Per-thread scalar scratch for one generator: caching sampler context + R-tree warm start
+/// (the game's `RTree.lastResult` is thread-local too).
+struct Scratch {
+    ctx: Ctx,
+    last: Option<climate::Cand>,
+}
+
 thread_local! {
-    static SCALAR_CTX: RefCell<Vec<(u64, Ctx)>> = const { RefCell::new(Vec::new()) };
+    static SCALAR_CTX: RefCell<Vec<(u64, Scratch)>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Gen26 {
     /// Run `f` with this thread's caching scalar context for this generator.
-    fn with_ctx<R>(&self, f: impl FnOnce(&mut Ctx) -> R) -> R {
+    fn with_ctx<R>(&self, f: impl FnOnce(&mut Scratch) -> R) -> R {
         SCALAR_CTX.with(|cell| {
             let mut v = cell.borrow_mut();
             let pos = match v.iter().position(|(u, _)| *u == self.uid) {
@@ -92,7 +102,7 @@ impl Gen26 {
                     if v.len() >= 8 {
                         v.remove(0);
                     }
-                    v.push((self.uid, Ctx::new(true)));
+                    v.push((self.uid, Scratch { ctx: Ctx::new(true), last: None }));
                     v.len() - 1
                 }
             };
@@ -100,8 +110,8 @@ impl Gen26 {
         })
     }
 
-    fn noise_biome(&self, c: &mut Ctx, qx: i32, qy: i32, qz: i32) -> BiomeId {
-        self.source.at(&self.climate, c, qx, qy, qz)
+    fn noise_biome(&self, s: &mut Scratch, qx: i32, qy: i32, qz: i32) -> BiomeId {
+        self.source.at(&self.climate, &mut s.ctx, &mut s.last, qx, qy, qz)
     }
 
     /// Noise biomes for a chunk + 1-quart margin, then the zoom helper.
@@ -110,7 +120,7 @@ impl Gen26 {
         let qh = (self.height / 4) as i32;
         let mut grid = Vec::new();
         self.source.chunk_grid(&self.climate, c, cx, cz, qmin, qh, &mut grid);
-        ChunkBiomes::new(self.zoom_seed, cx, cz, qmin, qh, &grid)
+        ChunkBiomes::new(self.zoom_seed, cx, cz, qmin, qh, &grid, false)
     }
 
     /// Per-block biomes of a chunk in section order (index `((y - min_y) * 16 + z) * 16 + x`),
@@ -122,18 +132,61 @@ impl Gen26 {
         for y in 0..self.height as i32 {
             for z in 0..16 {
                 for x in 0..16 {
-                    out.push(cb.get((cx << 4) + x, self.min_y + y, (cz << 4) + z));
+                    let (bx, by, bz) = ((cx << 4) + x, self.min_y + y, (cz << 4) + z);
+                    out.push(if self.flavor.v26_4 { cb.get(bx, by, bz) } else { cb.quart(bx, by, bz) });
                 }
             }
         }
         out
     }
 
+    /// Debug: time the scalar climate samplers and the R-tree search separately.
+    pub fn bench_biomes(&self, n: i32) -> String {
+        let mut c = Ctx::new(true);
+        let t0 = std::time::Instant::now();
+        let mut targets = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            targets.push(self.climate.target(&mut c, (i * 7 - 5000) << 2, 64, (i * 3 - 2000) << 2));
+        }
+        let t1 = t0.elapsed();
+        let mut each = [0f64; 6];
+        for (k, s) in self.climate.s.iter().enumerate() {
+            let mut c = Ctx::new(true);
+            let t = std::time::Instant::now();
+            let mut acc = 0f32;
+            for i in 0..n {
+                acc += s.value(&mut c, (i * 7 - 5000) << 2, 64, (i * 3 - 2000) << 2);
+            }
+            each[k] = t.elapsed().as_secs_f64() * 1e9 / n as f64;
+            std::hint::black_box(acc);
+        }
+        let t2 = std::time::Instant::now();
+        let mut acc = 0u32;
+        if let Source::MultiNoise(p) = &self.source {
+            for t in &targets {
+                acc = acc.wrapping_add(p.find(t).0 as u32);
+            }
+        }
+        let t3 = t2.elapsed();
+        std::hint::black_box(acc);
+        format!(
+            "climate {:.0} ns/sample (alone, uncached across fns: t {:.0} v {:.0} c {:.0} e {:.0} d {:.0} w {:.0}), rtree {:.0} ns/search",
+            t1.as_secs_f64() * 1e9 / n as f64,
+            each[0],
+            each[1],
+            each[2],
+            each[3],
+            each[4],
+            each[5],
+            t3.as_secs_f64() * 1e9 / n as f64
+        )
+    }
+
     /// Debug: climate target and the best-ranked parameter entries at a quart position.
     pub fn debug_biome(&self, qx: i32, qy: i32, qz: i32) -> String {
-        let mut c = Ctx::new(false);
-        let t = self.climate.target(&mut c, qx << 2, qy << 2, qz << 2);
-        let mut s = format!("target {t:?} -> {}\n", biome::name(self.noise_biome(&mut c, qx, qy, qz)));
+        let mut sc = Scratch { ctx: Ctx::new(false), last: None };
+        let t = self.climate.target(&mut sc.ctx, qx << 2, qy << 2, qz << 2);
+        let mut s = format!("target {t:?} -> {}\n", biome::name(self.noise_biome(&mut sc, qx, qy, qz)));
         if let Source::MultiNoise(p) = &self.source {
             for (d, b) in p.ranked(&t).iter().take(4) {
                 s += &format!("  {d:>12} {}\n", biome::name(*b));
@@ -179,18 +232,18 @@ impl WorldGenerator for Gen26 {
     }
 
     fn biome_at_quart(&self, qx: i32, qy: i32, qz: i32) -> BiomeId {
-        self.with_ctx(|c| self.noise_biome(c, qx, qy, qz))
+        self.with_ctx(|s| self.noise_biome(s, qx, qy, qz))
     }
 
     fn biomes_2d(&self, qx0: i32, qz0: i32, w: usize, h: usize, step: i32, qy: Option<i32>, out: &mut [BiomeId]) {
         if w == 0 || h == 0 {
             return;
         }
-        self.with_ctx(|c| match qy {
+        self.with_ctx(|sc| match qy {
             Some(y) => {
                 let mut grid = Vec::new();
                 if step == 1 {
-                    self.source.grid(&self.climate, c, qx0, y, qz0, w as i32, 1, h as i32, &mut grid);
+                    self.source.grid(&self.climate, &mut sc.ctx, qx0, y, qz0, w as i32, 1, h as i32, &mut grid);
                     let v = Vol::unit(w as i32, 1, h as i32, 0, 0, 0);
                     for j in 0..h {
                         for i in 0..w {
@@ -200,7 +253,7 @@ impl WorldGenerator for Gen26 {
                 } else {
                     for j in 0..h {
                         for i in 0..w {
-                            out[j * w + i] = self.noise_biome(c, qx0 + i as i32 * step, y, qz0 + j as i32 * step);
+                            out[j * w + i] = self.noise_biome(sc, qx0 + i as i32 * step, y, qz0 + j as i32 * step);
                         }
                     }
                 }
@@ -212,9 +265,9 @@ impl WorldGenerator for Gen26 {
                     for i in 0..w {
                         let qx = qx0 + i as i32 * step;
                         let qz = qz0 + j as i32 * step;
-                        let s = self.approx_surface(c, qx << 2, qz << 2);
+                        let s = self.approx_surface(&mut sc.ctx, qx << 2, qz << 2);
                         let qy = (jmath::floor_f32(s) >> 2).clamp(qmin, qmax);
-                        out[j * w + i] = self.noise_biome(c, qx, qy, qz);
+                        out[j * w + i] = self.noise_biome(sc, qx, qy, qz);
                     }
                 }
             }
@@ -222,10 +275,10 @@ impl WorldGenerator for Gen26 {
     }
 
     fn approx_heights(&self, x0: i32, z0: i32, w: usize, h: usize, step: i32, out: &mut [f32]) {
-        self.with_ctx(|c| {
+        self.with_ctx(|sc| {
             for j in 0..h {
                 for i in 0..w {
-                    out[j * w + i] = self.approx_surface(c, x0 + i as i32 * step, z0 + j as i32 * step);
+                    out[j * w + i] = self.approx_surface(&mut sc.ctx, x0 + i as i32 * step, z0 + j as i32 * step);
                 }
             }
         });
@@ -234,13 +287,19 @@ impl WorldGenerator for Gen26 {
     fn generate_chunk(&self, cx: i32, cz: i32, level: GenLevel) -> ChunkColumn {
         let mut col = ChunkColumn::new(cx, cz, self.min_y, self.height, level.min(GenLevel::Surface));
         let mut c = Ctx::new(true);
+        let mut tm = prof::start();
         let cb = {
             let mut bc = Ctx::new(true);
             self.chunk_biomes(&mut bc, cx, cz)
         };
         col.biomes.copy_from_slice(&cb.own);
+        tm.lap(0);
         if level >= GenLevel::Noise {
-            self.build_terrain(&mut c, &mut col, &cb, level);
+            if self.flavor.v26_4 {
+                self.build_terrain(&mut c, &mut col, &cb, level);
+            } else {
+                self.build_terrain_263(&mut c, &mut col, &cb, level);
+            }
         }
         for s in &mut col.sections {
             s.compact();
@@ -445,6 +504,8 @@ impl Gen26 {
                 deep_frozen_ocean: biome::id("minecraft:deep_frozen_ocean"),
             },
             probe,
+            flavor,
+            default_block: settings.get("default_block").map(material::block_state).unwrap_or(mcap_core::block::STONE),
         })
     }
 }
