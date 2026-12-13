@@ -47,16 +47,18 @@ impl TileKey {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Quality {
-    Biomes = 0,
-    Terrain = 1,
-    Exact = 2,
+    /// Quarter-resolution first pass (16x cheaper) so the screen fills instantly.
+    Sketch,
+    Biomes,
+    Terrain,
+    Exact,
 }
 
 impl Quality {
     /// Finest lod at which this quality is generated; coarser tiles fall back to Biomes.
     pub fn max_lod(self) -> u8 {
         match self {
-            Quality::Biomes => MAX_LOD,
+            Quality::Sketch | Quality::Biomes => MAX_LOD,
             Quality::Terrain | Quality::Exact => 1,
         }
     }
@@ -264,6 +266,7 @@ fn worker(shared: Arc<Shared>, tx: crossbeam_channel::Sender<TileResult>) {
         shared.busy.fetch_add(1, Ordering::Relaxed);
         let t = Instant::now();
         let data = match job.quality {
+            Quality::Sketch => Some(sketch_tile(&src, job.key)),
             Quality::Biomes => Some(biome_tile(&src, job.key)),
             Quality::Terrain => Some(terrain_tile(&src, job.key, false)),
             Quality::Exact => exact_tile(&src, job.key),
@@ -283,6 +286,42 @@ fn worker(shared: Arc<Shared>, tx: crossbeam_channel::Sender<TileResult>) {
             });
         }
     }
+}
+
+/// Quarter-resolution preview of [`biome_tile`]: heights bilinearly upsampled, biomes nearest.
+pub fn sketch_tile(src: &Source, key: TileKey) -> TileData {
+    const F: usize = 4;
+    let s = key.spacing();
+    let (ox, oz) = key.origin();
+    let x0 = ox - s;
+    let z0 = oz - s;
+    let n = TILE_TEX as usize;
+    let m = (n - 1) / F + 2;
+    let big = s * F as i64;
+    let mut h = vec![0f32; m * m];
+    src.generator.approx_heights(x0 as i32, z0 as i32, m, m, big as i32, &mut h);
+    let mut b = vec![BiomeId::default(); m * m];
+    src.generator.biomes_2d((x0 >> 2) as i32, (z0 >> 2) as i32, m, m, (big / 4) as i32, None, &mut b);
+    let sea = src.sea_level as f32;
+    let mut data = vec![[0u16; 4]; TILE_TEXELS];
+    for j in 0..n {
+        let fj = j as f32 / F as f32;
+        let j0 = (fj as usize).min(m - 2);
+        let tj = fj - j0 as f32;
+        for i in 0..n {
+            let fi = i as f32 / F as f32;
+            let i0 = (fi as usize).min(m - 2);
+            let ti = fi - i0 as f32;
+            let a = h[j0 * m + i0] + (h[j0 * m + i0 + 1] - h[j0 * m + i0]) * ti;
+            let c = h[(j0 + 1) * m + i0] + (h[(j0 + 1) * m + i0 + 1] - h[(j0 + 1) * m + i0]) * ti;
+            let hh = a + (c - a) * tj;
+            let bi = b[((fj + 0.5) as usize).min(m - 1) * m + ((fi + 0.5) as usize).min(m - 1)];
+            let water = if hh < sea { encode_height(sea) } else { 0 };
+            let snow = src.snowy.get(bi.0 as usize).copied().unwrap_or(false);
+            data[j * n + i] = [bi.0, encode_height(hh), water, if snow { FLAG_SNOW } else { 0 }];
+        }
+    }
+    TileData { data, color: None }
 }
 
 /// Fast tile: biomes at the approximate surface + approximate heights.

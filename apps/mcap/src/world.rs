@@ -30,8 +30,6 @@ pub struct LoadedWorld {
     pub assets: Arc<AssetPack>,
     pub looks: Arc<AssetLooks>,
     pub generator: Arc<dyn WorldGenerator>,
-    /// True when the non-accurate development stand-in is used.
-    pub preview: bool,
     pub load_ms: u128,
 }
 
@@ -67,14 +65,7 @@ pub fn load_profile_data(spec: &WorldSpec, progress: &dyn Fn(&str)) -> Result<Pr
 
 pub fn build_world(spec: WorldSpec, data: &ProfileData, texture_slots: u32) -> Result<LoadedWorld> {
     let t = Instant::now();
-    let (generator, preview) = match mcap_worldgen::create_generator(data.pack.clone(), spec.seed, &spec.dimension) {
-        Ok(g) => (g, false),
-        // TEMPORARY: development fallback while the native generator for this version is unavailable.
-        Err(e) if format!("{e}").contains("not implemented") => {
-            (Arc::new(crate::preview_gen::PreviewGenerator::new(spec.seed)) as Arc<dyn WorldGenerator>, true)
-        }
-        Err(e) => return Err(e),
-    };
+    let generator = mcap_worldgen::create_generator(data.pack.clone(), spec.seed, &spec.dimension)?;
     let looks = Arc::new(AssetLooks::new(data.assets.clone(), data.pack.clone(), texture_slots));
     Ok(LoadedWorld {
         spec,
@@ -82,7 +73,6 @@ pub fn build_world(spec: WorldSpec, data: &ProfileData, texture_slots: u32) -> R
         assets: data.assets.clone(),
         looks,
         generator,
-        preview,
         load_ms: t.elapsed().as_millis(),
     })
 }

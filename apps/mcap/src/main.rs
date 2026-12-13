@@ -9,7 +9,6 @@ mod exact;
 mod looks;
 mod map_view;
 mod mesher;
-mod preview_gen;
 mod settings;
 mod summary;
 mod theme;

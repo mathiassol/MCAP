@@ -451,7 +451,7 @@ impl App {
         let q = segmented(
             ui,
             "quality",
-            self.opts.quality as usize,
+            self.opts.quality as usize - 1,
             &[("Biomes", "Instant climate + biome map"), ("Terrain", "Native 1:1 terrain when zoomed in"), ("Exact", "Real game server: structures, trees, mods")],
         );
         let nq = [Quality::Biomes, Quality::Terrain, Quality::Exact][q];
@@ -460,7 +460,7 @@ impl App {
         }
         ui.label(
             RichText::new(match self.opts.quality {
-                Quality::Biomes => "Biomes and elevation at any zoom.",
+                Quality::Sketch | Quality::Biomes => "Biomes and elevation at any zoom.",
                 Quality::Terrain => "Exact native terrain and surface blocks below 2 blocks/px.",
                 Quality::Exact => "Runs the real game headless for full detail incl. mods.",
             })
@@ -547,9 +547,6 @@ impl App {
                     ui.label(RichText::new(format!("X {}   Z {}", h.block.0, h.block.1)).font(theme::mono(12.0)).color(TEXT_DIM));
                     ui.label(RichText::new(format!("≈ Y {:.0}   chunk {} {}", h.height, h.block.0 >> 4, h.block.1 >> 4)).font(theme::mono(12.0)).color(TEXT_FAINT));
                 });
-            }
-            if self.world.as_ref().is_some_and(|w| w.preview) {
-                ui.label(RichText::new("Preview terrain — native generator for this version not available yet").color(theme::WARN).small());
             }
             if let Some(e) = &self.error {
                 ui.add_space(6.0);
@@ -691,7 +688,7 @@ impl App {
         s.center = [self.cam.center.x, self.cam.center.y];
         s.zoom = self.cam.target_zoom;
         s.style = self.opts.style as u32;
-        s.quality = self.opts.quality as u32;
+        s.quality = (self.opts.quality as u32).saturating_sub(1);
         s.chunk_grid = self.opts.chunk_grid;
         s.region_grid = self.opts.region_grid;
         s.contours = self.opts.contours;

@@ -45,7 +45,9 @@ fn fake_install_roundtrip() {
     assert!(layout.is_installed());
     for lnk in [&layout.start_menu_shortcut, &layout.desktop_shortcut].into_iter().flatten() {
         let target = install::shortcut_target(lnk).unwrap();
-        assert_eq!(target.to_string_lossy().to_lowercase(), exe.to_string_lossy().to_lowercase());
+        // Compare canonical paths: TEMP may be an 8.3 short path (e.g. RUNNER~1 on CI).
+        let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        assert_eq!(canon(&target), canon(&exe));
     }
     assert_eq!(layout.installed_version().as_deref(), Some("0.0.1-test"));
     assert_eq!(

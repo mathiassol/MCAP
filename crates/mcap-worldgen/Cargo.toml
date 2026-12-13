@@ -7,7 +7,12 @@ license.workspace = true
 [dependencies]
 mcap-core = { workspace = true }
 anyhow = { workspace = true }
-serde_json = { workspace = true }
+# float_roundtrip: worldgen JSON contains 17-digit doubles (e.g. -0.35000000000000003) that must
+# parse to exactly the same bits as Java's Double.parseDouble.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 md-5 = { workspace = true }
 sha2 = { workspace = true }
 rayon = { workspace = true }
+
+[dev-dependencies]
+mcap-anvil = { workspace = true }
