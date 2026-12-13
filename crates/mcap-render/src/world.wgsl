@@ -118,6 +118,31 @@ fn fs_translucent(in: BlockOut) -> @location(0) vec4<f32> {
     return vec4<f32>(fog_mix(c, in.rel), a);
 }
 
+struct FarOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) color: vec3<f32>,
+    @location(1) rel: vec3<f32>,
+};
+
+@vertex
+fn vs_far(@location(0) pos: vec3<f32>, @location(1) color: vec4<f32>) -> FarOut {
+    var o: FarOut;
+    let rel = pos + chunk.offset.xyz;
+    o.pos = g.view_proj * vec4<f32>(rel, 1.0);
+    o.color = srgb_to_linear(color.rgb);
+    o.rel = rel;
+    return o;
+}
+
+@fragment
+fn fs_far(in: FarOut) -> @location(0) vec4<f32> {
+    // Real chunks cover the area near the camera.
+    if (length(in.rel.xz) < chunk.offset.w) {
+        discard;
+    }
+    return vec4<f32>(fog_mix(in.color, in.rel), 1.0);
+}
+
 struct FsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) ndc: vec2<f32>,

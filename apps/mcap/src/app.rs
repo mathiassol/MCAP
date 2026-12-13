@@ -359,7 +359,15 @@ impl App {
         } else {
             None
         };
-        self.play = Some(PlayState::new(w.generator.clone(), exact, looks, self.cam.center.x, self.cam.center.y, self.radius));
+        self.play = Some(PlayState::new(
+            w.generator.clone(),
+            exact,
+            looks,
+            Some(w.pack.clone()),
+            self.cam.center.x,
+            self.cam.center.y,
+            self.radius,
+        ));
     }
 
     // ----------------------------------------------------------------------------------- UI
@@ -620,7 +628,8 @@ impl App {
         p.rect_filled(prect.expand(2.0 * t), 11.0, fill);
         p.text(prect.center() - Vec2::new(14.0, 0.0), egui::Align2::RIGHT_CENTER, icon::PLAY, theme::icons(17.0), ACCENT_TEXT);
         p.text(prect.center() - Vec2::new(6.0, 0.0), egui::Align2::LEFT_CENTER, "Play", theme::bold(15.0), ACCENT_TEXT);
-        if presp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Fly through this spot in 3D · Esc to return").clicked() && can_play {
+        let key_play = !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::P));
+        if (presp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Fly through this spot in 3D (P) · Esc to return").clicked() || key_play) && can_play {
             self.enter_play();
         }
 

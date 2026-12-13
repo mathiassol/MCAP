@@ -5,7 +5,7 @@ use crate::theme;
 use eframe::egui::{self, Color32, Key, Pos2};
 use glam::{DVec3, Vec3};
 use mcap_core::{ChunkColumn, GenLevel};
-use mcap_render::world::{Camera, ChunkMeshData, SceneParams, WorldPaint, WorldRenderer};
+use mcap_render::world::{Camera, ChunkMeshData, FarVertex, SceneParams, WorldPaint, WorldRenderer};
 use mcap_worldgen::WorldGenerator;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -87,6 +87,56 @@ pub struct PlayState {
     grabbed: bool,
     last_exact_poll: Instant,
     pub exit_to: Option<(f64, f64)>,
+    generator: Arc<dyn WorldGenerator>,
+    pack: Option<Arc<mcap_core::DataPack>>,
+    far_center: Option<(f64, f64)>,
+    far_busy: bool,
+    far_tx: crossbeam_channel::Sender<((f64, f64), Vec<FarVertex>)>,
+    far_rx: crossbeam_channel::Receiver<((f64, f64), Vec<FarVertex>)>,
+    coverage: f32,
+}
+
+pub const FAR_N: u32 = 257;
+pub const FAR_SPACING: f64 = 16.0;
+
+/// Low-detail heightfield around (`cx`,`cz`): approximate terrain heights + biome colours.
+fn build_far(generator: &dyn WorldGenerator, pack: Option<&mcap_core::DataPack>, cx: f64, cz: f64) -> ((f64, f64), Vec<FarVertex>) {
+    let n = FAR_N as usize;
+    let s = FAR_SPACING;
+    let x0 = ((cx - s * (n as f64 - 1.0) / 2.0) / s).floor() * s;
+    let z0 = ((cz - s * (n as f64 - 1.0) / 2.0) / s).floor() * s;
+    let mut h = vec![0f32; n * n];
+    generator.approx_heights(x0 as i32, z0 as i32, n, n, s as i32, &mut h);
+    let mut b = vec![mcap_core::BiomeId::default(); n * n];
+    generator.biomes_2d((x0 as i32) >> 2, (z0 as i32) >> 2, n, n, (s as i32) / 4, None, &mut b);
+    let sea = generator.info().sea_level as f32;
+    let mut cache: HashMap<u16, ([u8; 4], [u8; 4])> = HashMap::new();
+    let mut out = Vec::with_capacity(n * n);
+    let light = Vec3::new(-0.45, 0.8, -0.4).normalize();
+    for j in 0..n {
+        for i in 0..n {
+            let k = j * n + i;
+            let (ground, water) = *cache.entry(b[k].0).or_insert_with(|| {
+                let name = mcap_core::biome::name(b[k]);
+                let g = if crate::colors::is_snowy(name) { [236, 240, 244, 255] } else { crate::colors::natural_color(name, pack) };
+                let w = crate::colors::water_color(name, pack);
+                (g, w)
+            });
+            let hh = |ii: usize, jj: usize| h[jj.min(n - 1) * n + ii.min(n - 1)];
+            let dx = hh(i + 1, j) - hh(i.saturating_sub(1), j);
+            let dz = hh(i, j + 1) - hh(i, j.saturating_sub(1));
+            let nrm = Vec3::new(-dx / (2.0 * s as f32), 1.0, -dz / (2.0 * s as f32)).normalize();
+            let shade = (0.55 + 0.6 * nrm.dot(light).max(0.0)).min(1.15);
+            let is_water = h[k] < sea;
+            let (c, y) = if is_water { (water, sea - 0.1) } else { (ground, h[k]) };
+            let f = if is_water { 1.0 } else { shade };
+            out.push(FarVertex {
+                pos: [(i as f64 * s) as f32, y, (j as f64 * s) as f32],
+                color: [(c[0] as f32 * f).min(255.0) as u8, (c[1] as f32 * f).min(255.0) as u8, (c[2] as f32 * f).min(255.0) as u8, 255],
+            });
+        }
+    }
+    ((x0, z0), out)
 }
 
 impl PlayState {
@@ -94,6 +144,7 @@ impl PlayState {
         generator: Arc<dyn WorldGenerator>,
         exact: Option<Arc<dyn ExactChunks>>,
         looks: Arc<dyn BlockLooks>,
+        pack: Option<Arc<mcap_core::DataPack>>,
         x: f64,
         z: f64,
         radius: i32,
@@ -105,6 +156,8 @@ impl PlayState {
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(1).max(2);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("mesh-{i}")).build().unwrap();
         let (tx, rx) = crossbeam_channel::unbounded();
+        let (far_tx, far_rx) = crossbeam_channel::unbounded();
+        let gen_for_far = generator.clone();
         if let Some(ex) = &exact {
             let (cx, cz) = ((x as i32) >> 4, (z as i32) >> 4);
             ex.request(cx - radius, cz - radius, cx + radius, cz + radius);
@@ -115,6 +168,13 @@ impl PlayState {
             speed: 24.0,
             fov_kick: 0.0,
             store: Arc::new(ChunkStore::new(generator, exact)),
+            generator: gen_for_far,
+            pack,
+            far_center: None,
+            far_busy: false,
+            far_tx,
+            far_rx,
+            coverage: 0.0,
             looks,
             pool,
             inflight: Arc::new(AtomicUsize::new(0)),
@@ -289,6 +349,40 @@ impl PlayState {
             self.meshed.insert(k);
             budget = budget.saturating_sub(bytes.max(1));
         }
+        // Distant terrain: rebuild in the background when the camera moved far enough.
+        if let Ok((origin, verts)) = self.far_rx.try_recv() {
+            renderer.set_far_terrain(device, origin, FAR_N, &verts);
+            self.far_busy = false;
+        }
+        let (px, pz) = (self.cam.pos.x, self.cam.pos.z);
+        let moved = self.far_center.is_none_or(|(fx, fz)| (fx - px).abs() > 512.0 || (fz - pz).abs() > 512.0);
+        if moved && !self.far_busy {
+            self.far_busy = true;
+            self.far_center = Some((px, pz));
+            let g = self.generator.clone();
+            let pack = self.pack.clone();
+            let tx = self.far_tx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(build_far(&*g, pack.as_deref(), px, pz));
+            });
+        }
+        // Radius around the camera fully covered by meshed chunks (the far terrain hole).
+        {
+            let (ccx, ccz) = self.center_chunk();
+            let mut r = 0;
+            'grow: while r < self.radius {
+                let n = r + 1;
+                for dz in -n..=n {
+                    for dx in -n..=n {
+                        if dx * dx + dz * dz <= n * n && !self.meshed.contains(&(ccx + dx, ccz + dz)) {
+                            break 'grow;
+                        }
+                    }
+                }
+                r = n;
+            }
+            self.coverage = (r as f32 - 1.0).max(0.0) * 16.0;
+        }
         // Unload far chunks.
         let (ccx, ccz) = self.center_chunk();
         let r = self.radius + 2;
@@ -327,12 +421,15 @@ impl PlayState {
     }
 
     pub fn scene(&self) -> SceneParams {
-        let fog_end = (self.radius as f32 - 1.0) * 16.0;
+        let chunk_dist = (self.radius as f32 - 1.0) * 16.0;
+        let fog_end = (FAR_N as f32 - 1.0) * FAR_SPACING as f32 * 0.46;
         SceneParams {
+            chunk_dist,
+            far_hole: self.coverage,
             sun_dir: Vec3::new(0.35, 0.82, 0.45).normalize(),
             sky_top: [0.44, 0.62, 0.98],
             sky_horizon: [0.78, 0.86, 0.98],
-            fog_start: fog_end * 0.62,
+            fog_start: fog_end * 0.35,
             fog_end,
             time: self.started.elapsed().as_secs_f32(),
         }

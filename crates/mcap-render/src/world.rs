@@ -44,6 +44,23 @@ pub struct ChunkMeshData {
     pub max_y: f32,
 }
 
+/// Vertex of the distant low-detail terrain heightfield.
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable, Debug, Default)]
+pub struct FarVertex {
+    /// Position relative to the far grid origin.
+    pub pos: [f32; 3],
+    /// Pre-shaded sRGB colour.
+    pub color: [u8; 4],
+}
+
+struct FarMesh {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    indices: u32,
+    origin: (f64, f64),
+}
+
 struct GpuMesh {
     vb: wgpu::Buffer,
     /// Quad counts per pass (6 indices each): opaque, cutout, translucent; contiguous in `vb`.
@@ -84,6 +101,10 @@ impl Camera {
 }
 
 pub struct SceneParams {
+    /// Max distance (blocks) at which chunk meshes are drawn.
+    pub chunk_dist: f32,
+    /// Radius (blocks) around the camera where the far terrain is cut away for real chunks.
+    pub far_hole: f32,
     pub sun_dir: Vec3,
     pub sky_top: [f32; 3],
     pub sky_horizon: [f32; 3],
@@ -98,6 +119,9 @@ pub struct WorldRenderer {
     translucent: wgpu::RenderPipeline,
     sky: wgpu::RenderPipeline,
     blit: wgpu::RenderPipeline,
+    far_pipeline: wgpu::RenderPipeline,
+    far: Option<FarMesh>,
+    far_slot: Option<u32>,
     globals: wgpu::Buffer,
     chunk_uniforms: wgpu::Buffer,
     chunk_uniform_cap: u64,
@@ -298,6 +322,37 @@ impl WorldRenderer {
             multiview_mask: None,
             cache: None,
         });
+        let far_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("world-far"),
+            layout: Some(&world_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_far"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<FarVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Unorm8x4],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_far"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format: COLOR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
+            }),
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Greater),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: ms,
+            multiview_mask: None,
+            cache: None,
+        });
         let blit = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("world-blit"),
             layout: Some(&blit_layout),
@@ -356,6 +411,9 @@ impl WorldRenderer {
             translucent,
             sky,
             blit,
+            far_pipeline,
+            far: None,
+            far_slot: None,
             globals,
             chunk_uniforms,
             chunk_uniform_cap,
@@ -521,6 +579,41 @@ impl WorldRenderer {
         );
     }
 
+    /// Replace the distant terrain: an `n x n` grid with `spacing` blocks between samples whose
+    /// first sample sits at world (`origin.0`, `origin.1`).
+    pub fn set_far_terrain(&mut self, device: &wgpu::Device, origin: (f64, f64), n: u32, verts: &[FarVertex]) {
+        use wgpu::util::DeviceExt;
+        if n < 2 || verts.len() < (n * n) as usize {
+            self.far = None;
+            return;
+        }
+        let mut idx: Vec<u32> = Vec::with_capacity(((n - 1) * (n - 1) * 6) as usize);
+        for j in 0..n - 1 {
+            for i in 0..n - 1 {
+                let a = j * n + i;
+                let b = a + 1;
+                let c = a + n;
+                let d = c + 1;
+                idx.extend_from_slice(&[a, c, b, b, c, d]);
+            }
+        }
+        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("far-vb"),
+            contents: bytemuck::cast_slice(verts),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("far-ib"),
+            contents: bytemuck::cast_slice(&idx),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        self.far = Some(FarMesh { vb, ib, indices: idx.len() as u32, origin });
+    }
+
+    pub fn clear_far_terrain(&mut self) {
+        self.far = None;
+    }
+
     pub fn remove_chunk(&mut self, key: (i32, i32)) {
         self.meshes.remove(&key);
     }
@@ -575,7 +668,7 @@ impl WorldRenderer {
         let row = |i: usize| glam::Vec4::new(m[0][i], m[1][i], m[2][i], m[3][i]);
         let (r0, r1, r3) = (row(0), row(1), row(3));
         let planes = [r3 + r0, r3 - r0, r3 + r1, r3 - r1, row(2)];
-        let max_d = scene.fog_end + 24.0;
+        let max_d = scene.chunk_dist + 24.0;
 
         let mut draws: Vec<((i32, i32), f32)> = Vec::with_capacity(self.meshes.len());
         for (&(cx, cz), m) in &self.meshes {
@@ -602,7 +695,7 @@ impl WorldRenderer {
         }
         // Front-to-back for opaque early-z; translucent is drawn in reverse.
         draws.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let n = draws.len() as u64;
+        let n = draws.len() as u64 + 1;
         if n > self.chunk_uniform_cap {
             self.chunk_uniform_cap = n.next_power_of_two();
             let (b, bg) = Self::make_chunk_uniforms(device, &self.chunk_bgl, self.chunk_uniform_cap);
@@ -623,6 +716,13 @@ impl WorldRenderer {
             if let Some(m) = self.meshes.get(&(*cx, *cz)) {
                 quads += (m.counts[0] + m.counts[1] + m.counts[2]) as u64;
             }
+        }
+        self.far_slot = None;
+        if let Some(f) = &self.far {
+            let mut u = ChunkUniform::zeroed();
+            u.offset = [(f.origin.0 - cam.pos.x) as f32, (-cam.pos.y) as f32, (f.origin.1 - cam.pos.z) as f32, scene.far_hole];
+            self.far_slot = Some(data.len() as u32);
+            data.push(u);
         }
         if !data.is_empty() {
             queue.write_buffer(&self.chunk_uniforms, 0, bytemuck::cast_slice(&data));
@@ -689,6 +789,13 @@ impl WorldRenderer {
         pass.draw(0..3, 0..1);
         let Some(tex_bg) = &self.tex_bg else { return };
         pass.set_bind_group(2, tex_bg, &[]);
+        if let (Some(f), Some(slot)) = (&self.far, self.far_slot) {
+            pass.set_pipeline(&self.far_pipeline);
+            pass.set_bind_group(1, &self.chunk_bg, &[slot * CHUNK_UNIFORM_STRIDE as u32]);
+            pass.set_vertex_buffer(0, f.vb.slice(..));
+            pass.set_index_buffer(f.ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..f.indices, 0, 0..1);
+        }
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         let stride = std::mem::size_of::<BlockVertex>() as u64;
         for (pi, pipeline) in [&self.opaque, &self.cutout].into_iter().enumerate() {
