@@ -19,6 +19,8 @@ pub struct Settings {
     pub radius: i32,
     pub auto_update: bool,
     pub eula_accepted: bool,
+    pub dimension: String,
+    pub exact: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +39,8 @@ impl Default for Settings {
             radius: 20,
             auto_update: true,
             eula_accepted: false,
+            dimension: "minecraft:overworld".into(),
+            exact: false,
         }
     }
 }

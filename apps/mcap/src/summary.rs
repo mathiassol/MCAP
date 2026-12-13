@@ -42,12 +42,20 @@ fn is_see_through(name: &str) -> bool {
     matches!(name, "minecraft:short_grass" | "minecraft:grass" | "minecraft:tall_grass" | "minecraft:fern" | "minecraft:large_fern" | "minecraft:light" | "minecraft:barrier" | "minecraft:structure_void")
 }
 
-pub fn summarize(c: &ChunkColumn, colorize: &Colorizer) -> ChunkSummary {
+/// Summarise a chunk's columns. `scan_from`: for ceiling dimensions (Nether), start below the
+/// roof, skip down to the first air and report the floor under it.
+pub fn summarize(c: &ChunkColumn, colorize: &Colorizer, scan_from: Option<i32>) -> ChunkSummary {
     let mut cols = Box::new([ColumnSummary::default(); 256]);
     let top_y = c.min_y + c.height as i32 - 1;
     for z in 0..16 {
         for x in 0..16 {
             let mut y = (c.heightmap[z * 16 + x] as i32 - 1).min(top_y);
+            if let Some(start) = scan_from {
+                y = y.min(start);
+                while y > c.min_y && !block::is_air(c.get(x, y, z)) {
+                    y -= 1;
+                }
+            }
             if y < c.min_y {
                 cols[z * 16 + x] = ColumnSummary { ground: c.min_y as i16, water: c.min_y as i16, ..Default::default() };
                 continue;
@@ -93,12 +101,13 @@ pub struct SummaryCache {
     shards: Vec<RwLock<HashMap<(i32, i32), Arc<ChunkSummary>>>>,
     cap_per_shard: usize,
     pub colorize: Arc<Colorizer>,
+    pub scan_from: Option<i32>,
 }
 
 impl SummaryCache {
-    pub fn new(capacity: usize, colorize: Arc<Colorizer>) -> Self {
+    pub fn new(capacity: usize, colorize: Arc<Colorizer>, scan_from: Option<i32>) -> Self {
         let n = 64;
-        SummaryCache { shards: (0..n).map(|_| RwLock::new(HashMap::new())).collect(), cap_per_shard: capacity / n + 1, colorize }
+        SummaryCache { shards: (0..n).map(|_| RwLock::new(HashMap::new())).collect(), cap_per_shard: capacity / n + 1, colorize, scan_from }
     }
 
     fn shard(&self, cx: i32, cz: i32) -> &RwLock<HashMap<(i32, i32), Arc<ChunkSummary>>> {
@@ -127,7 +136,7 @@ impl SummaryCache {
             return s;
         }
         let col = g.generate_chunk(cx, cz, level);
-        let s = Arc::new(summarize(&col, &*self.colorize));
+        let s = Arc::new(summarize(&col, &*self.colorize, self.scan_from));
         self.insert(cx, cz, s.clone());
         s
     }

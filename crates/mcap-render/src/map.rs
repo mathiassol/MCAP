@@ -16,7 +16,7 @@ use std::collections::HashMap;
 pub const TILE: u32 = 256;
 pub const TILE_TEX: u32 = TILE + 2;
 pub const TILE_TEXELS: usize = (TILE_TEX * TILE_TEX) as usize;
-pub const MAX_LAYERS: u32 = 224;
+pub const MAX_LAYERS: u32 = 256;
 pub const PALETTE_WIDTH: u32 = 4096;
 /// Palette rows: 0 = biome map colour, 1 = natural ground colour, 2 = water colour, 3 = foliage.
 pub const PALETTE_ROWS: u32 = 4;
@@ -280,8 +280,10 @@ impl MapRenderer {
         MAX_LAYERS
     }
 
-    /// Upload (or replace) a tile. Evicts the least recently drawn tile if full.
-    pub fn upload(&mut self, queue: &wgpu::Queue, key: u64, tile: &TileData) -> u32 {
+    /// Upload (or replace) a tile. Evicts the least recently drawn tile if full and returns
+    /// the evicted tile's key.
+    pub fn upload(&mut self, queue: &wgpu::Queue, key: u64, tile: &TileData) -> Option<u64> {
+        let mut evicted = None;
         let layer = if let Some(&l) = self.by_key.get(&key) {
             l
         } else {
@@ -296,6 +298,7 @@ impl MapRenderer {
                         .unwrap();
                     if let Some(old) = self.slots[i].take() {
                         self.by_key.remove(&old.key);
+                        evicted = Some(old.key);
                     }
                     i as u32
                 }
@@ -319,7 +322,7 @@ impl MapRenderer {
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(TILE_TEX * 4), rows_per_image: None },
             ext,
         );
-        layer
+        evicted
     }
 
     pub fn evict_all(&mut self) {

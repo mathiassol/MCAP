@@ -1,7 +1,7 @@
 //! Interactive 2D map: camera, input, tile scheduling and drawing.
 
 use crate::theme;
-use crate::tiles::{MAX_LOD, Quality, TileKey, TileManager};
+use crate::tiles::{DETAIL_MAX_LOD, MAX_LOD, Quality, TileKey, TileManager};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use glam::DVec2;
 use mcap_render::map::{MAPFLAG_CHUNK_GRID, MAPFLAG_CONTOURS, MAPFLAG_REGION_GRID, MapRenderer, MapStyle, MapView as GpuView, TILE, TileInstance};
@@ -33,7 +33,8 @@ impl Default for MapCamera {
 
 pub struct MapOptions {
     pub style: MapStyle,
-    pub quality: Quality,
+    /// Overlay real-game chunks wherever they have been generated.
+    pub exact: bool,
     pub chunk_grid: bool,
     pub region_grid: bool,
     pub contours: bool,
@@ -187,11 +188,11 @@ pub fn plan_frame(
                     wanted.push((k, Quality::Sketch, d));
                 }
                 wanted.push((k, Quality::Biomes, rank as f32 * 10.0 + 5.0 + d));
-                if l == lod && opts.quality >= Quality::Terrain && l <= Quality::Terrain.max_lod() {
+                if l == lod && l <= DETAIL_MAX_LOD {
                     wanted.push((k, Quality::Terrain, 40.0 + d));
-                }
-                if l == lod && opts.quality == Quality::Exact && l <= Quality::Exact.max_lod() {
-                    wanted.push((k, Quality::Exact, 60.0 + d));
+                    if opts.exact {
+                        wanted.push((k, Quality::Exact, 30.0 + d));
+                    }
                 }
             }
         }

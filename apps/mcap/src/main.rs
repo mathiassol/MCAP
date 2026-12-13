@@ -10,6 +10,7 @@ mod looks;
 mod map_view;
 mod mesher;
 mod settings;
+mod store;
 mod summary;
 mod theme;
 mod tiles;

@@ -55,7 +55,7 @@ pub struct SessionReport {
 }
 
 enum Cmd {
-    Area(i32, i32, i32, i32),
+    Area(String, i32, i32, i32, i32),
     Stop,
 }
 
@@ -134,7 +134,22 @@ impl ExactSession {
     /// Queue generation of the inclusive chunk rectangle. Chunks already fully generated on
     /// disk are reported immediately via `ChunksReady`.
     pub fn request_area(&self, cx0: i32, cz0: i32, cx1: i32, cz1: i32) {
-        let _ = self.tx.send(Cmd::Area(cx0.min(cx1), cz0.min(cz1), cx0.max(cx1), cz0.max(cz1)));
+        self.request_area_in(crate::world::OVERWORLD, cx0, cz0, cx1, cz1);
+    }
+
+    /// Like [`Self::request_area`] for any dimension (e.g. `minecraft:the_nether`).
+    pub fn request_area_in(&self, dim: &str, cx0: i32, cz0: i32, cx1: i32, cz1: i32) {
+        let _ = self.tx.send(Cmd::Area(dim.to_string(), cx0.min(cx1), cz0.min(cz1), cx0.max(cx1), cz0.max(cz1)));
+    }
+
+    /// Fully generated chunk of any dimension.
+    pub fn read_chunk_in(&self, dim: &str, cx: i32, cz: i32) -> Option<ChunkColumn> {
+        let w = self.shared.world.lock().unwrap().clone()?;
+        w.read_full_chunk_in(dim, cx, cz)
+    }
+
+    pub fn is_chunk_full_in(&self, dim: &str, cx: i32, cz: i32) -> bool {
+        self.shared.world.lock().unwrap().clone().is_some_and(|w| w.is_full_in(dim, cx, cz))
     }
 
     /// A fully generated chunk (`GenLevel::Full`) from the server's region files.
@@ -206,7 +221,7 @@ struct Worker {
     seed: i64,
     opts: ExactOptions,
     rx: Receiver<Cmd>,
-    pending: VecDeque<(i32, i32, i32, i32)>,
+    pending: VecDeque<(String, i32, i32, i32, i32)>,
     stop: bool,
     t0: Instant,
     proc: Option<Proc>,
@@ -264,7 +279,7 @@ impl Worker {
     fn pump_cmds(&mut self) -> bool {
         loop {
             match self.rx.try_recv() {
-                Ok(Cmd::Area(a, b, c, d)) => self.pending.push_back((a, b, c, d)),
+                Ok(Cmd::Area(dim, a, b, c, d)) => self.pending.push_back((dim, a, b, c, d)),
                 Ok(Cmd::Stop) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.stop = true;
                     return true;
@@ -503,7 +518,7 @@ impl Worker {
                 continue;
             }
             match self.rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(Cmd::Area(a, b, c, d)) => self.pending.push_back((a, b, c, d)),
+                Ok(Cmd::Area(dim, a, b, c, d)) => self.pending.push_back((dim, a, b, c, d)),
                 Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
                     self.stop = true;
                     return Ok(());
@@ -757,14 +772,18 @@ impl Worker {
         bail!("save-all flush timed out")
     }
 
-    fn generate(&mut self, cx: &Ctx, (x0, z0, x1, z1): (i32, i32, i32, i32)) -> Result<()> {
+    fn generate(&mut self, cx: &Ctx, (dim, x0, z0, x1, z1): (String, i32, i32, i32, i32)) -> Result<()> {
+        let dim = dim.as_str();
+        // Commands for other dimensions run through `execute in <dim>`.
+        let ex = if dim == crate::world::OVERWORLD { String::new() } else { format!("execute in {dim} run ") };
+        let ex_if = if dim == crate::world::OVERWORLD { "execute".to_string() } else { format!("execute in {dim}") };
         let w = self.sh.world.lock().unwrap().clone().context("no world")?;
         let t_start = Instant::now();
         let mut ready = Vec::new();
         let mut groups: BTreeMap<(i32, i32), Vec<(i32, i32)>> = BTreeMap::new();
         for cz in z0..=z1 {
             for cxx in x0..=x1 {
-                if w.is_full(cxx, cz) {
+                if w.is_full_in(dim, cxx, cz) {
                     ready.push((cxx, cz));
                 } else {
                     groups.entry((cxx.div_euclid(16), cz.div_euclid(16))).or_default().push((cxx, cz));
@@ -808,7 +827,7 @@ impl Worker {
                 let Some(mut g) = queue.pop_front() else { break };
                 let (a, b, c, d) = g.bbox;
                 self.proc.as_mut().context("no server")?.send(&format!(
-                    "forceload add {} {} {} {}",
+                    "{ex}forceload add {} {} {} {}",
                     a * 16,
                     b * 16,
                     c * 16 + 15,
@@ -828,7 +847,7 @@ impl Worker {
                 for g in &inflight {
                     for &(x, z) in &g.chunks {
                         if !g.loaded.contains(&(x, z)) {
-                            cmds.push(format!("execute if loaded {} 0 {} run say MCAPL {x} {z}", x * 16 + 8, z * 16 + 8));
+                            cmds.push(format!("{ex_if} if loaded {} 0 {} run say MCAPL {x} {z}", x * 16 + 8, z * 16 + 8));
                         }
                     }
                 }
@@ -867,7 +886,7 @@ impl Worker {
                 self.save_all()?;
                 for g in inflight.iter_mut() {
                     for &(x, z) in &g.chunks {
-                        if w.is_full(x, z) {
+                        if w.is_full_in(dim, x, z) {
                             g.loaded.insert((x, z));
                         }
                     }
@@ -895,14 +914,14 @@ impl Worker {
             for g in &complete {
                 let (a, b, c, d) = g.bbox;
                 self.proc.as_mut().context("no server")?.send(&format!(
-                    "forceload remove {} {} {} {}",
+                    "{ex}forceload remove {} {} {} {}",
                     a * 16,
                     b * 16,
                     c * 16 + 15,
                     d * 16 + 15
                 ))?;
                 for &(x, z) in &g.chunks {
-                    if w.is_full(x, z) {
+                    if w.is_full_in(dim, x, z) {
                         ready.push((x, z));
                     } else {
                         missing.push((x, z));

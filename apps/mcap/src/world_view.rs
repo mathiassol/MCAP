@@ -17,12 +17,22 @@ use std::time::Instant;
 pub trait ExactChunks: Send + Sync {
     fn chunk(&self, cx: i32, cz: i32) -> Option<Arc<ChunkColumn>>;
     fn request(&self, cx0: i32, cz0: i32, cx1: i32, cz1: i32);
+    /// Chunks that became available since the last call.
+    fn drain_new(&self) -> Vec<(i32, i32)>;
+}
+
+/// Look of the dimension in 3D.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum DimLook {
+    Overworld,
+    Nether,
+    End,
 }
 
 /// Deduplicating chunk store shared by mesh workers.
 pub struct ChunkStore {
     generator: Arc<dyn WorldGenerator>,
-    exact: Option<Arc<dyn ExactChunks>>,
+    pub exact: Option<Arc<dyn ExactChunks>>,
     map: Mutex<HashMap<(i32, i32), Arc<OnceLock<(Arc<ChunkColumn>, bool)>>>>,
 }
 
@@ -50,6 +60,9 @@ impl ChunkStore {
         let Some(ex) = &self.exact else { return false };
         let is_exact = self.map.lock().get(&(cx, cz)).and_then(|c| c.get().map(|v| v.1)).unwrap_or(false);
         if is_exact {
+            return false;
+        }
+        if !self.map.lock().contains_key(&(cx, cz)) {
             return false;
         }
         if let Some(c) = ex.chunk(cx, cz) {
@@ -87,6 +100,9 @@ pub struct PlayState {
     grabbed: bool,
     last_exact_poll: Instant,
     pub exit_to: Option<(f64, f64)>,
+    look: DimLook,
+    /// Centre chunk of the last real-game generation request.
+    exact_center: Option<(i32, i32)>,
     generator: Arc<dyn WorldGenerator>,
     pack: Option<Arc<mcap_core::DataPack>>,
     far_center: Option<(f64, f64)>,
@@ -148,11 +164,16 @@ impl PlayState {
         x: f64,
         z: f64,
         radius: i32,
+        look: DimLook,
     ) -> Self {
         let mut h = [0f32];
         generator.approx_heights(x as i32, z as i32, 1, 1, 1, &mut h);
         let sea = generator.info().sea_level as f32;
-        let y = h[0].max(sea) as f64 + 42.0;
+        let y = match look {
+            // Under the Nether roof, in the open cavern layer.
+            DimLook::Nether => 72.0,
+            _ => h[0].max(sea) as f64 + 42.0,
+        };
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(1).max(2);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("mesh-{i}")).build().unwrap();
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -190,6 +211,8 @@ impl PlayState {
             grabbed: false,
             last_exact_poll: Instant::now(),
             exit_to: None,
+            look,
+            exact_center: None,
         }
     }
 
@@ -396,12 +419,21 @@ impl PlayState {
         if self.started.elapsed().as_secs() % 4 == 0 {
             self.store.retain(|x, z| (x - ccx).abs() <= r + 1 && (z - ccz).abs() <= r + 1);
         }
-        // Exact chunks: periodically swap in real-game chunks.
-        if self.last_exact_poll.elapsed().as_millis() > 700 {
+        // Real-game chunks: keep generating around the camera and swap them in as they arrive.
+        if let Some(ex) = self.store.exact.clone() {
+            let (ccx, ccz) = self.center_chunk();
+            let far = self.exact_center.is_none_or(|(x, z)| (x - ccx).abs() > 3 || (z - ccz).abs() > 3);
+            if far {
+                self.exact_center = Some((ccx, ccz));
+                let r = self.radius;
+                ex.request(ccx - r, ccz - r, ccx + r, ccz + r);
+            }
+        }
+        if self.last_exact_poll.elapsed().as_millis() > 250 {
             self.last_exact_poll = Instant::now();
-            let keys: Vec<_> = self.meshed.iter().copied().collect();
+            let fresh = self.store.exact.as_ref().map(|e| e.drain_new()).unwrap_or_default();
             let mut changed = Vec::new();
-            for k in keys {
+            for k in fresh {
                 if self.store.upgrade(k.0, k.1) {
                     changed.push(k);
                 }
@@ -427,8 +459,16 @@ impl PlayState {
             chunk_dist,
             far_hole: self.coverage,
             sun_dir: Vec3::new(0.35, 0.82, 0.45).normalize(),
-            sky_top: [0.44, 0.62, 0.98],
-            sky_horizon: [0.78, 0.86, 0.98],
+            sky_top: match self.look {
+                DimLook::Overworld => [0.44, 0.62, 0.98],
+                DimLook::Nether => [0.20, 0.03, 0.02],
+                DimLook::End => [0.05, 0.03, 0.08],
+            },
+            sky_horizon: match self.look {
+                DimLook::Overworld => [0.78, 0.86, 0.98],
+                DimLook::Nether => [0.34, 0.08, 0.05],
+                DimLook::End => [0.16, 0.12, 0.20],
+            },
             fog_start: fog_end * 0.35,
             fog_end,
             time: self.started.elapsed().as_secs_f32(),

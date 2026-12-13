@@ -4,10 +4,10 @@ use crate::colors;
 use crate::map_view::{self, MapCamera, MapOptions};
 use crate::summary::SummaryCache;
 use crate::theme::{self, ACCENT, ACCENT_TEXT, BORDER, PANEL, RAISED, TEXT, TEXT_DIM, TEXT_FAINT};
-use crate::tiles::{Quality, Source, TileManager};
+use crate::tiles::{Source, TileManager};
 use crate::world::{self, LoadedWorld, ProfileData, WorldSpec};
 use crate::world_view::PlayState;
-use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
+use eframe::egui::{self, Align, Color32, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
 use egui_phosphor::regular as icon;
 use glam::DVec2;
 use mcap_core::{BiomeId, biome};
@@ -91,9 +91,15 @@ pub struct App {
     settings: crate::settings::Settings,
     last_save: Instant,
     exact: Option<Arc<crate::exact::ExactBridge>>,
+    /// Identity (profile/world/seed) the running exact server belongs to.
+    exact_world: String,
     exact_error: Option<String>,
     eula_prompt: bool,
     update: crate::update::Updater,
+    /// Selected dimension id and the dimensions of the loaded world `(id, has_ceiling)`.
+    dimension: String,
+    dims: Vec<(String, bool)>,
+    store: Option<Arc<crate::store::WorldStore>>,
 }
 
 const EULA_TEXT: &str = "MCAP will download the official Minecraft server (and your profile's mod loader) and run it headless on this PC to generate chunks exactly as the game does. Running the server requires accepting the Minecraft End User License Agreement.";
@@ -130,7 +136,7 @@ impl App {
             cam: MapCamera::default(),
             opts: MapOptions {
                 style: MapStyle::Biomes,
-                quality: Quality::Terrain,
+                exact: false,
                 chunk_grid: true,
                 region_grid: false,
                 contours: false,
@@ -146,9 +152,13 @@ impl App {
             settings: st.clone(),
             last_save: Instant::now(),
             exact: None,
+            exact_world: String::new(),
             exact_error: None,
             eula_prompt: false,
             update: crate::update::Updater::start(cc.egui_ctx.clone()),
+            dimension: if st.dimension.is_empty() { "minecraft:overworld".into() } else { st.dimension.clone() },
+            dims: Vec::new(),
+            store: None,
         };
         app.selected = app.targets.iter().position(|t| t.id == st.target).unwrap_or(0);
         app.seed_text = if st.seed.trim().is_empty() { random_seed().to_string() } else { st.seed.clone() };
@@ -156,7 +166,7 @@ impl App {
         app.cam.zoom = st.zoom.clamp(map_view::MIN_ZOOM, map_view::MAX_ZOOM);
         app.cam.target_zoom = app.cam.zoom;
         app.opts.style = [MapStyle::Biomes, MapStyle::Terrain, MapStyle::Mono][(st.style as usize).min(2)];
-        app.opts.quality = [Quality::Biomes, Quality::Terrain, Quality::Exact][(st.quality as usize).min(2)];
+        app.opts.exact = st.exact;
         app.opts.chunk_grid = st.chunk_grid;
         app.opts.region_grid = st.region_grid;
         app.opts.contours = st.contours;
@@ -185,7 +195,7 @@ impl App {
             profile: t.profile.clone(),
             world,
             seed,
-            dimension: "minecraft:overworld".into(),
+            dimension: self.dimension.clone(),
         };
         let reuse = self.profile_data.clone().filter(|d| d.profile_id == data_id);
         let (tx, rx) = channel();
@@ -199,6 +209,11 @@ impl App {
                     None => Arc::new(world::load_profile_data(&spec, &progress)?),
                 };
                 progress("Preparing generator");
+                let mut spec = spec;
+                // Fall back to the overworld if the saved dimension doesn't exist in this profile.
+                if !world::dimensions(&data.pack).iter().any(|(d, _)| *d == spec.dimension) {
+                    spec.dimension = "minecraft:overworld".into();
+                }
                 let w = world::build_world(spec, &data, TEXTURE_SLOTS)?;
                 Ok((data, w))
             })();
@@ -233,30 +248,58 @@ impl App {
         }
     }
 
+    fn ceiling(&self) -> bool {
+        self.dims.iter().any(|(d, c)| *d == self.dimension && *c)
+    }
+
     fn install_world(&mut self, w: Arc<LoadedWorld>) {
+        self.dims = world::dimensions(&w.pack);
+        self.dimension = w.spec.dimension.clone();
+        let ceiling = self.ceiling();
+        let scan_from = ceiling.then_some(100);
         let looks = w.looks.clone();
         let colorize: Arc<crate::summary::Colorizer> = Arc::new(move |b, bi| looks.map_color(b, bi));
+        // Everything generated for this world is cached on disk under a stable key.
+        let world_id = format!("{}|{}", w.spec.profile_id, w.spec.seed);
+        let key = crate::store::world_key(&[
+            &world_id,
+            &w.spec.mc_version,
+            &w.pack.layers.join(";"),
+            &w.pack.file_count().to_string(),
+        ]);
+        let store = crate::store::WorldStore::open(&key, &self.dimension);
         let generator = w.generator.clone();
         let sea = generator.info().sea_level;
+        let st = store.clone();
         self.tiles.set_source(|epoch| {
             Some(Source {
                 epoch,
                 generator,
                 sea_level: sea,
-                summaries: Arc::new(SummaryCache::new(24_000, colorize)),
-                exact: parking_lot::RwLock::new(None),
+                summaries: Arc::new(SummaryCache::new(24_000, colorize, scan_from)),
+                store: st,
                 snowy: crate::tiles::snowy_table(),
+                fixed_biome_qy: ceiling.then_some(16),
             })
         });
         self.palette_len = 0;
-        self.exact = None; // dropping the bridge stops the previous server
-        self.exact_error = None;
+        // Same world, other dimension: keep the server running and just retarget it.
+        if self.exact_world == world_id {
+            if let Some(b) = &self.exact {
+                b.set_dimension(&self.dimension, store.clone(), scan_from);
+            }
+        } else {
+            self.exact = None; // dropping the bridge stops the previous server
+            self.exact_world = world_id;
+            self.exact_error = None;
+        }
+        self.store = Some(store);
         self.world = Some(w);
     }
 
     /// Start (or keep) the real-game server when Exact quality is selected.
     fn ensure_exact(&mut self) {
-        if self.opts.quality != Quality::Exact || self.exact.is_some() || self.exact_error.is_some() || self.eula_prompt {
+        if !self.opts.exact || self.exact.is_some() || self.exact_error.is_some() || self.eula_prompt {
             return;
         }
         let Some(w) = self.world.clone() else { return };
@@ -267,13 +310,10 @@ impl App {
         let spec = crate::exact::spec_for(w.spec.profile.as_deref(), &w.spec.mc_version, w.spec.world.as_ref());
         let looks = w.looks.clone();
         let colorize: Arc<crate::summary::Colorizer> = Arc::new(move |b, bi| looks.map_color(b, bi));
-        match crate::exact::ExactBridge::start(spec, w.spec.seed, colorize) {
-            Ok(b) => {
-                if let Some(src) = self.tiles.source() {
-                    *src.exact.write() = Some(b.clone());
-                }
-                self.exact = Some(b);
-            }
+        let Some(store) = self.store.clone() else { return };
+        let scan_from = self.ceiling().then_some(100);
+        match crate::exact::ExactBridge::start(spec, w.spec.seed, colorize, &self.dimension, store, scan_from) {
+            Ok(b) => self.exact = Some(b),
             Err(e) => self.exact_error = Some(format!("{e:#}")),
         }
     }
@@ -302,7 +342,7 @@ impl App {
                         close = true;
                     }
                     if ui.button("Cancel").clicked() {
-                        self.opts.quality = Quality::Terrain;
+                        self.opts.exact = false;
                         close = true;
                     }
                 });
@@ -330,8 +370,15 @@ impl App {
             map.evict_all();
             self.uploaded_epoch = self.tiles.epoch();
         }
+        let mut evicted = Vec::new();
         for t in results {
-            map.upload(&rs.queue, t.key.pack(), &t.data);
+            if let Some(e) = map.upload(&rs.queue, t.key.pack(), &t.data) {
+                evicted.push(e);
+            }
+        }
+        drop(r);
+        for e in evicted {
+            self.tiles.forget(e);
         }
     }
 
@@ -346,7 +393,7 @@ impl App {
         let g = &w.generator;
         let mut h = [0f32];
         g.approx_heights(b.0 as i32, b.1 as i32, 1, 1, 1, &mut h);
-        let qy = ((h[0].max(g.info().sea_level as f32) as i32) - 1) >> 2;
+        let qy = if self.ceiling() { 16 } else { ((h[0].max(g.info().sea_level as f32) as i32) - 1) >> 2 };
         let bi = g.biome_at_quart((b.0 >> 2) as i32, qy, (b.1 >> 2) as i32);
         self.hover = Some(HoverInfo { block: b, biome: bi, height: h[0] });
     }
@@ -354,10 +401,13 @@ impl App {
     fn enter_play(&mut self) {
         let Some(w) = &self.world else { return };
         let looks: Arc<dyn crate::mesher::BlockLooks> = w.looks.clone();
-        let exact: Option<Arc<dyn crate::world_view::ExactChunks>> = if self.opts.quality == Quality::Exact {
-            self.exact.clone().map(|b| b as Arc<dyn crate::world_view::ExactChunks>)
-        } else {
-            None
+        let exact: Option<Arc<dyn crate::world_view::ExactChunks>> =
+            if self.opts.exact { self.exact.clone().map(|b| b as Arc<dyn crate::world_view::ExactChunks>) } else { None };
+        let look = match self.dimension.as_str() {
+            "minecraft:the_nether" => crate::world_view::DimLook::Nether,
+            "minecraft:the_end" => crate::world_view::DimLook::End,
+            _ if self.ceiling() => crate::world_view::DimLook::Nether,
+            _ => crate::world_view::DimLook::Overworld,
         };
         self.play = Some(PlayState::new(
             w.generator.clone(),
@@ -367,6 +417,7 @@ impl App {
             self.cam.center.x,
             self.cam.center.y,
             self.radius,
+            look,
         ));
     }
 
@@ -447,28 +498,40 @@ impl App {
         }
 
         ui.add_space(12.0);
-        section(ui, "Generation");
-        let q = segmented(
-            ui,
-            "quality",
-            self.opts.quality as usize - 1,
-            &[("Biomes", "Instant climate + biome map"), ("Terrain", "Native 1:1 terrain when zoomed in"), ("Exact", "Real game server: structures, trees, mods")],
-        );
-        let nq = [Quality::Biomes, Quality::Terrain, Quality::Exact][q];
-        if nq != self.opts.quality {
-            self.opts.quality = nq;
+        section(ui, "Dimension");
+        let mut new_dim = None;
+        egui::ComboBox::from_id_salt("dimension")
+            .width(ui.available_width())
+            .selected_text(world::pretty_dimension(&self.dimension))
+            .show_ui(ui, |ui| {
+                for (d, _) in &self.dims {
+                    if ui.selectable_label(*d == self.dimension, world::pretty_dimension(d)).clicked() && *d != self.dimension {
+                        new_dim = Some(d.clone());
+                    }
+                }
+            });
+        if let Some(d) = new_dim {
+            self.dimension = d;
+            self.apply();
+        }
+
+        ui.add_space(12.0);
+        section(ui, "Real game");
+        let was = self.opts.exact;
+        toggle_row(ui, "Exact (trees, structures, mods)", &mut self.opts.exact);
+        if was != self.opts.exact {
+            self.tiles.exact_toggled(self.opts.exact);
         }
         ui.label(
-            RichText::new(match self.opts.quality {
-                Quality::Sketch | Quality::Biomes => "Biomes and elevation at any zoom.",
-                Quality::Terrain => "Exact native terrain and surface blocks below 2 blocks/px.",
-                Quality::Exact => "Runs the real game headless for full detail incl. mods.",
+            RichText::new(if self.opts.exact {
+                "Play generates the real world around you. Generated areas show on the map."
+            } else {
+                "Native terrain is exact to the block; turn on for features and mod content."
             })
             .small()
             .color(TEXT_FAINT),
         );
-
-        if self.opts.quality == Quality::Exact {
+        if self.opts.exact {
             ui.add_space(4.0);
             if let Some(e) = &self.exact_error {
                 ui.label(RichText::new(e).small().color(theme::ERR));
@@ -698,7 +761,8 @@ impl App {
         s.center = [self.cam.center.x, self.cam.center.y];
         s.zoom = self.cam.target_zoom;
         s.style = self.opts.style as u32;
-        s.quality = (self.opts.quality as u32).saturating_sub(1);
+        s.exact = self.opts.exact;
+        s.dimension = self.dimension.clone();
         s.chunk_grid = self.opts.chunk_grid;
         s.region_grid = self.opts.region_grid;
         s.contours = self.opts.contours;
@@ -721,9 +785,11 @@ impl eframe::App for App {
         }
         self.poll_loading();
         self.ensure_exact();
-        if let Some(b) = &self.exact {
-            if !b.pump().is_empty() {
-                self.tiles.exact_progress();
+        if let Some(b) = self.exact.clone() {
+            b.pump();
+            let fresh = b.take_ingested();
+            if !fresh.is_empty() {
+                self.tiles.exact_chunks_arrived(&fresh);
             }
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
