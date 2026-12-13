@@ -15,4 +15,5 @@ sha2 = { workspace = true }
 rayon = { workspace = true }
 
 [dev-dependencies]
+mcap-profiles = { path = "../mcap-profiles" }
 mcap-anvil = { workspace = true }

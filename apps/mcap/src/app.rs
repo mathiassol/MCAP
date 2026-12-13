@@ -548,10 +548,6 @@ impl App {
                     ui.label(RichText::new(format!("≈ Y {:.0}   chunk {} {}", h.height, h.block.0 >> 4, h.block.1 >> 4)).font(theme::mono(12.0)).color(TEXT_FAINT));
                 });
             }
-            if let Some(e) = &self.error {
-                ui.add_space(6.0);
-                ui.label(RichText::new(e).color(theme::ERR).small());
-            }
         });
     }
 
@@ -581,8 +577,22 @@ impl App {
         map_view::draw_overlays(ui, &self.cam, rect);
         self.update_hover(hover_block);
         if self.world.is_none() {
-            let msg = if let Some((l, _)) = &self.loading { format!("{l}…") } else { self.error.clone().unwrap_or_default() };
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, msg, theme::mono(13.0), TEXT_DIM);
+            if let Some((l, _)) = &self.loading {
+                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, format!("{l}…"), theme::mono(13.0), TEXT_DIM);
+            }
+        }
+        if let Some(e) = self.error.clone() {
+            let (title, body) = friendly_error(&e);
+            egui::Area::new(egui::Id::new("error-card")).anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO).show(ui.ctx(), |ui| {
+                Frame::new().fill(PANEL).corner_radius(10).stroke(Stroke::new(1.0, BORDER)).inner_margin(16).show(ui, |ui| {
+                    ui.set_max_width(460.0);
+                    ui.label(RichText::new(title).font(theme::bold(15.0)).color(TEXT));
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(body).color(TEXT_DIM));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Details").small().color(TEXT_FAINT)).on_hover_text(e.clone());
+                });
+            });
         }
 
         // Floating controls: go-to (top right).
@@ -821,4 +831,27 @@ fn random_seed() -> i64 {
     x = x.wrapping_mul(0xff51afd7ed558ccd);
     x ^= x >> 33;
     x as i64
+}
+
+/// Turn internal errors into something a user can act on.
+fn friendly_error(e: &str) -> (String, String) {
+    if e.contains("v26 world generation not implemented") {
+        return (
+            "Minecraft 26.x isn't supported natively yet".into(),
+            "Native generation for 26.x versions is coming in an update (MCAP updates itself). 1.21.x profiles work now.".into(),
+        );
+    }
+    if let Some(i) = e.find("unsupported density function type ") {
+        let t = e[i + 34..].split_whitespace().next().unwrap_or("").to_string();
+        let m = t.split(':').next().unwrap_or("a mod").to_string();
+        return (
+            format!("This profile uses custom terrain from {m}"),
+            format!("The mod adds terrain code ({t}) that MCAP can't generate natively yet. Try another profile or world; support is being added."),
+        );
+    }
+    if e.contains("client jar") {
+        return ("Couldn't get the Minecraft game files".into(), "MCAP needs the version's client jar (downloaded from Mojang if not installed). Check your internet connection.".into());
+    }
+    let short: String = e.chars().take(220).collect();
+    ("Couldn't load this world".into(), short)
 }

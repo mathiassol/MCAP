@@ -1989,6 +1989,7 @@ dependencies = [
  "anyhow",
  "mcap-anvil",
  "mcap-core",
+ "mcap-profiles",
  "md-5",
  "rayon",
  "serde_json",
