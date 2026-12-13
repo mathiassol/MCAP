@@ -11,7 +11,7 @@ use crate::world::WorldReader;
 use crate::{EventCallback, ExactEvent, ExactOptions, Loader, ServerSpec, eula_accepted};
 use anyhow::{Context, Result, anyhow, bail};
 use mcap_core::ChunkColumn;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{HashMap, BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -508,25 +508,8 @@ impl Worker {
         self.sh.report(|r| r.time_to_ready = Some(self.t0.elapsed()));
         self.emit(ExactEvent::Ready);
 
-        // 6. Serve requests.
-        loop {
-            if let Some(a) = self.pending.pop_front() {
-                self.generate(&cx, a)?;
-                if self.stop {
-                    return Ok(());
-                }
-                continue;
-            }
-            match self.rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(Cmd::Area(dim, a, b, c, d)) => self.pending.push_back((dim, a, b, c, d)),
-                Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
-                    self.stop = true;
-                    return Ok(());
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-            self.check_alive()?;
-        }
+        // 6. Serve requests (nearest-to-latest-request first, small batches).
+        self.serve(&cx)
     }
 
     fn check_alive(&mut self) -> Result<()> {
@@ -772,72 +755,101 @@ impl Worker {
         bail!("save-all flush timed out")
     }
 
-    fn generate(&mut self, cx: &Ctx, (dim, x0, z0, x1, z1): (String, i32, i32, i32, i32)) -> Result<()> {
-        let dim = dim.as_str();
-        // Commands for other dimensions run through `execute in <dim>`.
-        let ex = if dim == crate::world::OVERWORLD { String::new() } else { format!("execute in {dim} run ") };
-        let ex_if = if dim == crate::world::OVERWORLD { "execute".to_string() } else { format!("execute in {dim}") };
-        let w = self.sh.world.lock().unwrap().clone().context("no world")?;
-        let t_start = Instant::now();
-        let mut ready = Vec::new();
-        let mut groups: BTreeMap<(i32, i32), Vec<(i32, i32)>> = BTreeMap::new();
-        for cz in z0..=z1 {
-            for cxx in x0..=x1 {
-                if w.is_full_in(dim, cxx, cz) {
-                    ready.push((cxx, cz));
-                } else {
-                    groups.entry((cxx.div_euclid(16), cz.div_euclid(16))).or_default().push((cxx, cz));
-                }
-            }
-        }
-        if !ready.is_empty() {
-            self.emit(ExactEvent::ChunksReady(ready));
-        }
-        let total: usize = groups.values().map(Vec::len).sum();
-        if total == 0 {
-            return Ok(());
-        }
-        let use_execute = mojang::at_least(&cx.v.id, (1, 19, 4));
+    /// Generation scheduler. All requested chunks go into one pool of 4x4-chunk batches; the
+    /// batch nearest to the most recent request is always forced next, so whatever the user is
+    /// looking at right now generates first. Chunks already on disk are reported immediately.
+    fn serve(&mut self, cx: &Ctx) -> Result<()> {
+        const GROUP: i32 = 4;
         struct Group {
+            dim: String,
             chunks: Vec<(i32, i32)>,
             bbox: (i32, i32, i32, i32),
             loaded: HashSet<(i32, i32)>,
             last_progress: Instant,
         }
-        let mut queue: VecDeque<Group> = groups
-            .into_values()
-            .map(|chunks| {
-                let bbox = chunks.iter().fold((i32::MAX, i32::MAX, i32::MIN, i32::MIN), |b, &(x, z)| {
-                    (b.0.min(x), b.1.min(z), b.2.max(x), b.3.max(z))
-                });
-                Group { chunks, bbox, loaded: HashSet::new(), last_progress: Instant::now() }
-            })
-            .collect();
-        let mut inflight: Vec<Group> = Vec::new();
-        let mut done = 0usize;
-        let mut loaded_total = 0usize;
-        self.emit(ExactEvent::Generating { done: 0, total });
+        fn prefix(dim: &str) -> (String, String) {
+            if dim == crate::world::OVERWORLD {
+                (String::new(), "execute".to_string())
+            } else {
+                (format!("execute in {dim} run "), format!("execute in {dim}"))
+            }
+        }
+        let w = self.sh.world.lock().unwrap().clone().context("no world")?;
+        let use_execute = mojang::at_least(&cx.v.id, (1, 19, 4));
         let parallel = self.opts.parallel_batches.max(1);
+        let mut queued: HashMap<(String, i32, i32), Vec<(i32, i32)>> = HashMap::new();
+        let mut seen: HashSet<(String, i32, i32)> = HashSet::new();
+        let mut focus: (String, f64, f64) = (crate::world::OVERWORLD.to_string(), 0.0, 0.0);
+        let mut inflight: Vec<Group> = Vec::new();
         let mut poll_round = 0u64;
+        let (mut done, mut total) = (0usize, 0usize);
         loop {
             if self.pump_cmds() {
                 return Ok(());
             }
-            while inflight.len() < parallel {
-                let Some(mut g) = queue.pop_front() else { break };
-                let (a, b, c, d) = g.bbox;
+            // Absorb new requests; the newest one becomes the focus.
+            while let Some((dim, x0, z0, x1, z1)) = self.pending.pop_front() {
+                focus = (dim.clone(), (x0 + x1) as f64 / 2.0, (z0 + z1) as f64 / 2.0);
+                let mut ready = Vec::new();
+                for cz in z0..=z1 {
+                    for cxx in x0..=x1 {
+                        if seen.contains(&(dim.clone(), cxx, cz)) {
+                            continue;
+                        }
+                        if w.is_full_in(&dim, cxx, cz) {
+                            ready.push((cxx, cz));
+                        } else {
+                            seen.insert((dim.clone(), cxx, cz));
+                            queued.entry((dim.clone(), cxx.div_euclid(GROUP), cz.div_euclid(GROUP))).or_default().push((cxx, cz));
+                            total += 1;
+                        }
+                    }
+                }
+                if !ready.is_empty() {
+                    self.emit(ExactEvent::ChunksReady(ready));
+                }
+            }
+            // Force the batches nearest to the focus.
+            while inflight.len() < parallel && !queued.is_empty() {
+                let key = queued
+                    .keys()
+                    .min_by(|a, b| {
+                        let d = |k: &(String, i32, i32)| {
+                            let cxf = (k.1 * GROUP) as f64 + GROUP as f64 / 2.0;
+                            let czf = (k.2 * GROUP) as f64 + GROUP as f64 / 2.0;
+                            let dd = (cxf - focus.1).powi(2) + (czf - focus.2).powi(2);
+                            if k.0 == focus.0 { dd } else { dd + 1e12 }
+                        };
+                        d(a).total_cmp(&d(b))
+                    })
+                    .cloned()
+                    .unwrap();
+                let chunks = queued.remove(&key).unwrap();
+                let bbox = chunks.iter().fold((i32::MAX, i32::MAX, i32::MIN, i32::MIN), |b, &(x, z)| {
+                    (b.0.min(x), b.1.min(z), b.2.max(x), b.3.max(z))
+                });
+                let (ex, _) = prefix(&key.0);
                 self.proc.as_mut().context("no server")?.send(&format!(
                     "{ex}forceload add {} {} {} {}",
-                    a * 16,
-                    b * 16,
-                    c * 16 + 15,
-                    d * 16 + 15
+                    bbox.0 * 16,
+                    bbox.1 * 16,
+                    bbox.2 * 16 + 15,
+                    bbox.3 * 16 + 15
                 ))?;
-                g.last_progress = Instant::now();
-                inflight.push(g);
+                inflight.push(Group { dim: key.0, chunks, bbox, loaded: HashSet::new(), last_progress: Instant::now() });
             }
             if inflight.is_empty() {
-                break;
+                // Idle: wait for the next request.
+                match self.rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(Cmd::Area(dim, a, b, c, d)) => self.pending.push_back((dim, a, b, c, d)),
+                    Ok(Cmd::Stop) | Err(RecvTimeoutError::Disconnected) => {
+                        self.stop = true;
+                        return Ok(());
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+                self.check_alive()?;
+                continue;
             }
             // Poll which forced chunks are fully loaded (entity-ticking == status full).
             poll_round += 1;
@@ -845,9 +857,10 @@ impl Worker {
             if use_execute {
                 let mut cmds = Vec::new();
                 for g in &inflight {
+                    let (_, ex_if) = prefix(&g.dim);
                     for &(x, z) in &g.chunks {
                         if !g.loaded.contains(&(x, z)) {
-                            cmds.push(format!("{ex_if} if loaded {} 0 {} run say MCAPL {x} {z}", x * 16 + 8, z * 16 + 8));
+                            cmds.push(format!("{ex_if} if loaded {} 0 {} run say MCAPL {} {x} {z}", x * 16 + 8, z * 16 + 8, g.dim));
                         }
                     }
                 }
@@ -871,9 +884,10 @@ impl Worker {
                     }
                     if let Some(i) = l.find("MCAPL ") {
                         let mut it = l[i + 6..].split_whitespace();
+                        let dim = it.next().unwrap_or("");
                         if let (Some(Ok(x)), Some(Ok(z))) = (it.next().map(str::parse::<i32>), it.next().map(str::parse::<i32>)) {
                             for g in inflight.iter_mut() {
-                                if g.chunks.contains(&(x, z)) {
+                                if g.dim == dim && g.chunks.contains(&(x, z)) {
                                     g.loaded.insert((x, z));
                                 }
                             }
@@ -886,7 +900,7 @@ impl Worker {
                 self.save_all()?;
                 for g in inflight.iter_mut() {
                     for &(x, z) in &g.chunks {
-                        if w.is_full_in(dim, x, z) {
+                        if w.is_full_in(&g.dim, x, z) {
                             g.loaded.insert((x, z));
                         }
                     }
@@ -894,8 +908,6 @@ impl Worker {
             }
             let after: usize = inflight.iter().map(|g| g.loaded.len()).sum();
             if after != before {
-                loaded_total += after - before;
-                self.emit(ExactEvent::Generating { done: loaded_total.min(total), total });
                 for g in inflight.iter_mut() {
                     g.last_progress = Instant::now();
                 }
@@ -905,13 +917,13 @@ impl Worker {
                 inflight.into_iter().partition(|g| g.loaded.len() == g.chunks.len() || stalled);
             inflight = rest;
             if complete.is_empty() {
-                std::thread::sleep(Duration::from_millis(if after == before { 400 } else { 150 }));
+                std::thread::sleep(Duration::from_millis(if after == before { 250 } else { 60 }));
                 continue;
             }
             self.save_all()?;
             let mut ready = Vec::new();
-            let mut missing = Vec::new();
             for g in &complete {
+                let (ex, _) = prefix(&g.dim);
                 let (a, b, c, d) = g.bbox;
                 self.proc.as_mut().context("no server")?.send(&format!(
                     "{ex}forceload remove {} {} {} {}",
@@ -921,33 +933,21 @@ impl Worker {
                     d * 16 + 15
                 ))?;
                 for &(x, z) in &g.chunks {
-                    if w.is_full_in(dim, x, z) {
+                    if w.is_full_in(&g.dim, x, z) {
                         ready.push((x, z));
                     } else {
-                        missing.push((x, z));
+                        // Let a later request retry it.
+                        seen.remove(&(g.dim.clone(), x, z));
                     }
                 }
                 done += g.chunks.len();
-            }
-            if !missing.is_empty() {
-                self.emit(ExactEvent::Warning(format!(
-                    "{} chunk(s) did not reach status full (first: {:?})",
-                    missing.len(),
-                    missing[0]
-                )));
             }
             self.sh.report(|r| r.chunks_generated += ready.len());
             if !ready.is_empty() {
                 self.emit(ExactEvent::ChunksReady(ready));
             }
-            if done > loaded_total {
-                // Stalled groups finished without every chunk loading; keep progress monotonic.
-                loaded_total = done;
-                self.emit(ExactEvent::Generating { done: loaded_total.min(total), total });
-            }
+            self.emit(ExactEvent::Generating { done: done.min(total), total });
         }
-        self.sh.report(|r| r.generation_time += t_start.elapsed());
-        Ok(())
     }
 }
 

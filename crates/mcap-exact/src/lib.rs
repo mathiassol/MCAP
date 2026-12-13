@@ -134,7 +134,7 @@ impl Default for ExactOptions {
             xmx_mb: None,
             max_attempts: 8,
             start_timeout: Duration::from_secs(20 * 60),
-            parallel_batches: 2,
+            parallel_batches: 6,
             allow_vanilla_fallback: true,
             static_filter: true,
             on_event: None,

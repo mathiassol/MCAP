@@ -99,6 +99,8 @@ pub struct App {
     /// Selected dimension id and the dimensions of the loaded world `(id, has_ceiling)`.
     dimension: String,
     dims: Vec<(String, bool)>,
+    play_after_eula: bool,
+    play_without_exact: bool,
     store: Option<Arc<crate::store::WorldStore>>,
 }
 
@@ -158,6 +160,8 @@ impl App {
             update: crate::update::Updater::start(cc.egui_ctx.clone()),
             dimension: if st.dimension.is_empty() { "minecraft:overworld".into() } else { st.dimension.clone() },
             dims: Vec::new(),
+            play_after_eula: false,
+            play_without_exact: false,
             store: None,
         };
         app.selected = app.targets.iter().position(|t| t.id == st.target).unwrap_or(0);
@@ -299,7 +303,8 @@ impl App {
 
     /// Start (or keep) the real-game server when Exact quality is selected.
     fn ensure_exact(&mut self) {
-        if !self.opts.exact || self.exact.is_some() || self.exact_error.is_some() || self.eula_prompt {
+        let wanted = self.opts.exact || self.play.is_some();
+        if !wanted || self.exact.is_some() || self.exact_error.is_some() || self.eula_prompt {
             return;
         }
         let Some(w) = self.world.clone() else { return };
@@ -323,6 +328,7 @@ impl App {
             return;
         }
         let mut close = false;
+        let mut accepted = false;
         egui::Window::new("exact-eula")
             .title_bar(false)
             .resizable(false)
@@ -340,8 +346,9 @@ impl App {
                     if ui.add(egui::Button::new(RichText::new("I accept").color(ACCENT_TEXT)).fill(ACCENT)).clicked() {
                         let _ = mcap_exact::accept_eula(&mcap_exact::default_cache_root());
                         close = true;
+                        accepted = true;
                     }
-                    if ui.button("Cancel").clicked() {
+                    if ui.button(if self.play_after_eula { "Play without it" } else { "Cancel" }).clicked() {
                         self.opts.exact = false;
                         close = true;
                     }
@@ -349,6 +356,11 @@ impl App {
             });
         if close {
             self.eula_prompt = false;
+            if std::mem::take(&mut self.play_after_eula) {
+                self.play_without_exact = !accepted;
+                self.enter_play();
+                self.play_without_exact = false;
+            }
         }
     }
 
@@ -399,10 +411,15 @@ impl App {
     }
 
     fn enter_play(&mut self) {
+        // Play generates the real world around you; that needs the EULA once.
+        if !mcap_exact::eula_accepted(&mcap_exact::default_cache_root()) && !self.play_without_exact {
+            self.eula_prompt = true;
+            self.play_after_eula = true;
+            return;
+        }
         let Some(w) = &self.world else { return };
         let looks: Arc<dyn crate::mesher::BlockLooks> = w.looks.clone();
-        let exact: Option<Arc<dyn crate::world_view::ExactChunks>> =
-            if self.opts.exact { self.exact.clone().map(|b| b as Arc<dyn crate::world_view::ExactChunks>) } else { None };
+        let exact: Option<Arc<dyn crate::world_view::ExactChunks>> = self.exact.clone().map(|b| b as Arc<dyn crate::world_view::ExactChunks>);
         let look = match self.dimension.as_str() {
             "minecraft:the_nether" => crate::world_view::DimLook::Nether,
             "minecraft:the_end" => crate::world_view::DimLook::End,
@@ -518,20 +535,16 @@ impl App {
         ui.add_space(12.0);
         section(ui, "Real game");
         let was = self.opts.exact;
-        toggle_row(ui, "Exact (trees, structures, mods)", &mut self.opts.exact);
+        toggle_row(ui, "Show real chunks on map", &mut self.opts.exact);
         if was != self.opts.exact {
             self.tiles.exact_toggled(self.opts.exact);
         }
         ui.label(
-            RichText::new(if self.opts.exact {
-                "Play generates the real world around you. Generated areas show on the map."
-            } else {
-                "Native terrain is exact to the block; turn on for features and mod content."
-            })
+            RichText::new("Play generates the real game around you (trees, structures, mods). Those areas stay saved and show on the map when this is on.")
             .small()
             .color(TEXT_FAINT),
         );
-        if self.opts.exact {
+        if self.opts.exact || self.exact.is_some() {
             ui.add_space(4.0);
             if let Some(e) = &self.exact_error {
                 ui.label(RichText::new(e).small().color(theme::ERR));
@@ -712,6 +725,9 @@ impl App {
         let rect = ui.max_rect();
         let ctx = ui.ctx().clone();
         let Some(play) = &mut self.play else { return };
+        if let Some(b) = &self.exact {
+            play.attach_exact(b.clone());
+        }
         if !play.update(&ctx) {
             if let Some((x, z)) = play.exit_to {
                 self.cam.center = DVec2::new(x, z);
@@ -748,7 +764,14 @@ impl App {
                 colors::pretty_biome(biome::name(w.generator.biome_at_quart((p.x.floor() as i32) >> 2, (p.y.floor() as i32) >> 2, (p.z.floor() as i32) >> 2)))
             })
             .unwrap_or_default();
-        play.ui(ui, rect, stats, &biome_name);
+        let line = match &self.exact {
+            Some(b) => {
+                let st = b.status.lock();
+                if st.ready { format!("{biome_name}  ·  real world: {}", st.line) } else { format!("{biome_name}  ·  {}", st.line) }
+            }
+            None => biome_name,
+        };
+        play.ui(ui, rect, stats, &line);
         ctx.request_repaint();
     }
 }

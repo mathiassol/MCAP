@@ -32,20 +32,28 @@ pub enum DimLook {
 /// Deduplicating chunk store shared by mesh workers.
 pub struct ChunkStore {
     generator: Arc<dyn WorldGenerator>,
-    pub exact: Option<Arc<dyn ExactChunks>>,
+    exact: parking_lot::RwLock<Option<Arc<dyn ExactChunks>>>,
     map: Mutex<HashMap<(i32, i32), Arc<OnceLock<(Arc<ChunkColumn>, bool)>>>>,
 }
 
 impl ChunkStore {
     pub fn new(generator: Arc<dyn WorldGenerator>, exact: Option<Arc<dyn ExactChunks>>) -> Self {
-        ChunkStore { generator, exact, map: Mutex::new(HashMap::new()) }
+        ChunkStore { generator, exact: parking_lot::RwLock::new(exact), map: Mutex::new(HashMap::new()) }
+    }
+
+    pub fn exact(&self) -> Option<Arc<dyn ExactChunks>> {
+        self.exact.read().clone()
+    }
+
+    pub fn set_exact(&self, ex: Arc<dyn ExactChunks>) {
+        *self.exact.write() = Some(ex);
     }
 
     /// Returns (chunk, is_exact).
     pub fn get(&self, cx: i32, cz: i32) -> (Arc<ChunkColumn>, bool) {
         let cell = self.map.lock().entry((cx, cz)).or_default().clone();
         cell.get_or_init(|| {
-            if let Some(ex) = &self.exact {
+            if let Some(ex) = self.exact() {
                 if let Some(c) = ex.chunk(cx, cz) {
                     return (c, true);
                 }
@@ -57,7 +65,7 @@ impl ChunkStore {
 
     /// Replace a native chunk once the exact one shows up. Returns true if it changed.
     pub fn upgrade(&self, cx: i32, cz: i32) -> bool {
-        let Some(ex) = &self.exact else { return false };
+        let Some(ex) = self.exact() else { return false };
         let is_exact = self.map.lock().get(&(cx, cz)).and_then(|c| c.get().map(|v| v.1)).unwrap_or(false);
         if is_exact {
             return false;
@@ -213,6 +221,14 @@ impl PlayState {
             exit_to: None,
             look,
             exact_center: None,
+        }
+    }
+
+    /// Real-game chunks became available (server finished starting): use them from now on.
+    pub fn attach_exact(&mut self, ex: Arc<dyn ExactChunks>) {
+        if self.store.exact().is_none() {
+            self.store.set_exact(ex);
+            self.exact_center = None;
         }
     }
 
@@ -420,7 +436,7 @@ impl PlayState {
             self.store.retain(|x, z| (x - ccx).abs() <= r + 1 && (z - ccz).abs() <= r + 1);
         }
         // Real-game chunks: keep generating around the camera and swap them in as they arrive.
-        if let Some(ex) = self.store.exact.clone() {
+        if let Some(ex) = self.store.exact() {
             let (ccx, ccz) = self.center_chunk();
             let far = self.exact_center.is_none_or(|(x, z)| (x - ccx).abs() > 3 || (z - ccz).abs() > 3);
             if far {
@@ -431,7 +447,7 @@ impl PlayState {
         }
         if self.last_exact_poll.elapsed().as_millis() > 250 {
             self.last_exact_poll = Instant::now();
-            let fresh = self.store.exact.as_ref().map(|e| e.drain_new()).unwrap_or_default();
+            let fresh = self.store.exact().map(|e| e.drain_new()).unwrap_or_default();
             let mut changed = Vec::new();
             for k in fresh {
                 if self.store.upgrade(k.0, k.1) {
