@@ -1,0 +1,5 @@
+# raw.githubusercontent.com serves the blob exactly as committed, so the line endings stored in
+# git are the ones users download. Batch files must be CRLF; keep git from normalising them.
+*.cmd -text
+*.bat -text
+*.ps1 text eol=crlf

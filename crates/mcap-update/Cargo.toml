@@ -1,9 +1,28 @@
 [package]
 name = "mcap-update"
+description = "Release lookup, self-update and per-user install/uninstall logic shared by MCAP and MCAP-Setup"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-mcap-core = { workspace = true }
-anyhow = { workspace = true }
+log = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+# rustls + the OS certificate store (works behind corporate TLS-inspecting proxies).
+ureq = { workspace = true, features = ["platform-verifier"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

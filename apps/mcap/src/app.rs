@@ -20,6 +20,10 @@ use std::time::Instant;
 pub const TEXTURE_SLOTS: u32 = 2048;
 
 pub fn icon() -> egui::IconData {
+    if let Ok(img) = image::load_from_memory(include_bytes!("../../../assets/icon/mcap.png")) {
+        let img = img.to_rgba8();
+        return egui::IconData { width: img.width(), height: img.height(), rgba: img.into_raw() };
+    }
     // Monochrome isometric-cube mark drawn procedurally (crisp at any size).
     let s = 64usize;
     let mut rgba = vec![0u8; s * s * 4];
@@ -84,7 +88,15 @@ pub struct App {
     started: Instant,
     radius: i32,
     uploaded_epoch: u64,
+    settings: crate::settings::Settings,
+    last_save: Instant,
+    exact: Option<Arc<crate::exact::ExactBridge>>,
+    exact_error: Option<String>,
+    eula_prompt: bool,
+    update: crate::update::Updater,
 }
+
+const EULA_TEXT: &str = "MCAP will download the official Minecraft server (and your profile's mod loader) and run it headless on this PC to generate chunks exactly as the game does. Running the server requires accepting the Minecraft End User License Agreement.";
 
 struct HoverInfo {
     block: (i64, i64),
@@ -104,6 +116,7 @@ impl App {
             r.callback_resources.insert(world);
         }
         let targets = crate::profiles_glue::discover_targets();
+        let st = crate::settings::Settings::load();
         let mut app = App {
             targets,
             selected: 0,
@@ -128,10 +141,26 @@ impl App {
             hover: None,
             goto_text: String::new(),
             started: Instant::now(),
-            radius: 20,
+            radius: st.radius.clamp(6, 40),
             uploaded_epoch: 0,
+            settings: st.clone(),
+            last_save: Instant::now(),
+            exact: None,
+            exact_error: None,
+            eula_prompt: false,
+            update: crate::update::Updater::start(cc.egui_ctx.clone()),
         };
-        app.seed_text = random_seed().to_string();
+        app.selected = app.targets.iter().position(|t| t.id == st.target).unwrap_or(0);
+        app.seed_text = if st.seed.trim().is_empty() { random_seed().to_string() } else { st.seed.clone() };
+        app.cam.center = DVec2::new(st.center[0], st.center[1]);
+        app.cam.zoom = st.zoom.clamp(map_view::MIN_ZOOM, map_view::MAX_ZOOM);
+        app.cam.target_zoom = app.cam.zoom;
+        app.opts.style = [MapStyle::Biomes, MapStyle::Terrain, MapStyle::Mono][(st.style as usize).min(2)];
+        app.opts.quality = [Quality::Biomes, Quality::Terrain, Quality::Exact][(st.quality as usize).min(2)];
+        app.opts.chunk_grid = st.chunk_grid;
+        app.opts.region_grid = st.region_grid;
+        app.opts.contours = st.contours;
+        app.opts.relief = st.relief;
         app.apply();
         app
     }
@@ -215,12 +244,72 @@ impl App {
                 generator,
                 sea_level: sea,
                 summaries: Arc::new(SummaryCache::new(24_000, colorize)),
-                exact: None,
+                exact: parking_lot::RwLock::new(None),
                 snowy: crate::tiles::snowy_table(),
             })
         });
         self.palette_len = 0;
+        self.exact = None; // dropping the bridge stops the previous server
+        self.exact_error = None;
         self.world = Some(w);
+    }
+
+    /// Start (or keep) the real-game server when Exact quality is selected.
+    fn ensure_exact(&mut self) {
+        if self.opts.quality != Quality::Exact || self.exact.is_some() || self.exact_error.is_some() || self.eula_prompt {
+            return;
+        }
+        let Some(w) = self.world.clone() else { return };
+        if !mcap_exact::eula_accepted(&mcap_exact::default_cache_root()) {
+            self.eula_prompt = true;
+            return;
+        }
+        let spec = crate::exact::spec_for(w.spec.profile.as_deref(), &w.spec.mc_version, w.spec.world.as_ref());
+        let looks = w.looks.clone();
+        let colorize: Arc<crate::summary::Colorizer> = Arc::new(move |b, bi| looks.map_color(b, bi));
+        match crate::exact::ExactBridge::start(spec, w.spec.seed, colorize) {
+            Ok(b) => {
+                if let Some(src) = self.tiles.source() {
+                    *src.exact.write() = Some(b.clone());
+                }
+                self.exact = Some(b);
+            }
+            Err(e) => self.exact_error = Some(format!("{e:#}")),
+        }
+    }
+
+    fn eula_dialog(&mut self, ctx: &egui::Context) {
+        if !self.eula_prompt {
+            return;
+        }
+        let mut close = false;
+        egui::Window::new("exact-eula")
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(420.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Exact mode runs the real game").font(theme::bold(16.0)).color(TEXT));
+                ui.add_space(6.0);
+                ui.label(RichText::new(EULA_TEXT).color(TEXT_DIM));
+                ui.add_space(4.0);
+                ui.hyperlink_to(RichText::new("Read the Minecraft EULA").color(TEXT), "https://aka.ms/MinecraftEULA");
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(RichText::new("I accept").color(ACCENT_TEXT)).fill(ACCENT)).clicked() {
+                        let _ = mcap_exact::accept_eula(&mcap_exact::default_cache_root());
+                        close = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.opts.quality = Quality::Terrain;
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            self.eula_prompt = false;
+        }
     }
 
     fn upload_tiles(&mut self, frame: &eframe::Frame) {
@@ -265,7 +354,12 @@ impl App {
     fn enter_play(&mut self) {
         let Some(w) = &self.world else { return };
         let looks: Arc<dyn crate::mesher::BlockLooks> = w.looks.clone();
-        self.play = Some(PlayState::new(w.generator.clone(), None, looks, self.cam.center.x, self.cam.center.y, self.radius));
+        let exact: Option<Arc<dyn crate::world_view::ExactChunks>> = if self.opts.quality == Quality::Exact {
+            self.exact.clone().map(|b| b as Arc<dyn crate::world_view::ExactChunks>)
+        } else {
+            None
+        };
+        self.play = Some(PlayState::new(w.generator.clone(), exact, looks, self.cam.center.x, self.cam.center.y, self.radius));
     }
 
     // ----------------------------------------------------------------------------------- UI
@@ -366,6 +460,36 @@ impl App {
             .color(TEXT_FAINT),
         );
 
+        if self.opts.quality == Quality::Exact {
+            ui.add_space(4.0);
+            if let Some(e) = &self.exact_error {
+                ui.label(RichText::new(e).small().color(theme::ERR));
+            } else if let Some(b) = &self.exact {
+                let st = b.status.lock().clone();
+                ui.horizontal(|ui| {
+                    let glyph = if st.failed.is_some() {
+                        icon::WARNING
+                    } else if st.ready {
+                        icon::CHECK_CIRCLE
+                    } else {
+                        spinner(self.started)
+                    };
+                    ui.label(RichText::new(glyph).font(theme::icons(13.0)).color(TEXT_DIM));
+                    ui.label(RichText::new(&st.line).font(theme::mono(11.0)).color(TEXT_DIM));
+                });
+                if let Some(f) = &st.failed {
+                    ui.label(RichText::new(f).small().color(theme::ERR));
+                }
+                if let Some(f) = &st.fallback {
+                    ui.label(RichText::new(format!("Mods could not be loaded: {f}")).small().color(theme::WARN));
+                }
+                if !st.excluded.is_empty() {
+                    ui.label(RichText::new(format!("{} client-only mods skipped", st.excluded.len())).small().color(TEXT_FAINT))
+                        .on_hover_text(st.excluded.join(", "));
+                }
+            }
+        }
+
         ui.add_space(12.0);
         section(ui, "Map");
         let s = segmented(ui, "style", self.opts.style as usize, &[("Biomes", ""), ("Terrain", ""), ("Mono", "")]);
@@ -386,6 +510,11 @@ impl App {
         // Bottom: hover + status.
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             ui.add_space(4.0);
+            if self.update.ui(ui) {
+                self.snapshot_settings();
+                self.settings.save();
+                self.update.install();
+            }
             let busy = self.tiles.busy();
             let (glyph, status) = if let Some((l, _)) = &self.loading {
                 (spinner(self.started), format!("{l}…"))
@@ -545,9 +674,44 @@ impl App {
     }
 }
 
+impl App {
+    fn snapshot_settings(&mut self) {
+        let s = &mut self.settings;
+        s.target = self.targets.get(self.selected).map(|t| t.id.clone()).unwrap_or_default();
+        s.seed = self.seed_text.clone();
+        s.center = [self.cam.center.x, self.cam.center.y];
+        s.zoom = self.cam.target_zoom;
+        s.style = self.opts.style as u32;
+        s.quality = self.opts.quality as u32;
+        s.chunk_grid = self.opts.chunk_grid;
+        s.region_grid = self.opts.region_grid;
+        s.contours = self.opts.contours;
+        s.relief = self.opts.relief;
+        s.radius = self.radius;
+    }
+}
+
 impl eframe::App for App {
+    fn on_exit(&mut self) {
+        self.snapshot_settings();
+        self.settings.save();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.last_save.elapsed().as_secs() >= 20 {
+            self.snapshot_settings();
+            self.settings.save();
+            self.last_save = Instant::now();
+        }
         self.poll_loading();
+        self.ensure_exact();
+        if let Some(b) = &self.exact {
+            if !b.pump().is_empty() {
+                self.tiles.exact_progress();
+            }
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        self.eula_dialog(ui.ctx());
         self.upload_tiles(frame);
         if self.play.is_some() {
             egui::CentralPanel::default().frame(Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| self.play_panel(ui, frame));

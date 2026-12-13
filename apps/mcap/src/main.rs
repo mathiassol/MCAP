@@ -4,10 +4,13 @@
 mod app;
 mod profiles_glue;
 mod colors;
+mod update;
+mod exact;
 mod looks;
 mod map_view;
 mod mesher;
 mod preview_gen;
+mod settings;
 mod summary;
 mod theme;
 mod tiles;
@@ -21,6 +24,11 @@ use std::sync::Arc;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> eframe::Result<()> {
+    // `MCAP.exe --uninstall` (registered UninstallString) and post-update cleanup.
+    if let Some(code) = mcap_update::handle_cli() {
+        std::process::exit(code);
+    }
+    let _ = mcap_update::cleanup_old();
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.power_preference = mcap_render::wgpu::PowerPreference::HighPerformance;
     setup.device_descriptor = Arc::new(|adapter| {

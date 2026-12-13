@@ -1860,14 +1860,20 @@ dependencies = [
  "crossbeam-channel",
  "eframe",
  "egui-phosphor",
+ "embed-resource",
  "glam",
+ "image",
  "mcap-assets",
  "mcap-core",
+ "mcap-exact",
  "mcap-profiles",
  "mcap-render",
+ "mcap-update",
  "mcap-worldgen",
  "parking_lot",
  "rayon",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

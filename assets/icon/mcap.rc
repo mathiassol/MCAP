@@ -1,0 +1,61 @@
+// Shared Windows resource script for MCAP.exe and MCAP-Setup.exe:
+// app icon (resource id 1), application manifest, version info.
+//
+// Paths are relative to this file. Per-binary values come in as preprocessor macros from
+// build.rs (see assets/icon/build.rs.example); the defaults below are used otherwise.
+#pragma code_page(65001)
+
+#ifndef MCAP_VER_MAJOR
+#define MCAP_VER_MAJOR 0
+#endif
+#ifndef MCAP_VER_MINOR
+#define MCAP_VER_MINOR 0
+#endif
+#ifndef MCAP_VER_PATCH
+#define MCAP_VER_PATCH 0
+#endif
+#ifndef MCAP_VER_STR
+#define MCAP_VER_STR "0.0.0"
+#endif
+#ifndef MCAP_FILE_DESC
+#define MCAP_FILE_DESC "MCAP"
+#endif
+#ifndef MCAP_ORIGINAL_FILENAME
+#define MCAP_ORIGINAL_FILENAME "MCAP.exe"
+#endif
+
+// Icon id 1 is what Explorer, the taskbar, shortcuts and LoadImage(…, 1, …) pick up.
+1 ICON "mcap.ico"
+
+// 1 = CREATEPROCESS_MANIFEST_RESOURCE_ID, 24 = RT_MANIFEST
+1 24 "app.manifest"
+
+// 1 = VS_VERSION_INFO
+1 VERSIONINFO
+FILEVERSION MCAP_VER_MAJOR, MCAP_VER_MINOR, MCAP_VER_PATCH, 0
+PRODUCTVERSION MCAP_VER_MAJOR, MCAP_VER_MINOR, MCAP_VER_PATCH, 0
+FILEFLAGSMASK 0x3FL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "mathiassol"
+            VALUE "FileDescription", MCAP_FILE_DESC
+            VALUE "FileVersion", MCAP_VER_STR
+            VALUE "InternalName", MCAP_ORIGINAL_FILENAME
+            VALUE "LegalCopyright", "MIT License"
+            VALUE "OriginalFilename", MCAP_ORIGINAL_FILENAME
+            VALUE "ProductName", "MCAP"
+            VALUE "ProductVersion", MCAP_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END

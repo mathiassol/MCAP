@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+mcap-update = { workspace = true }
 mcap-core = { workspace = true }
 mcap-render = { workspace = true }
 anyhow = { workspace = true }
@@ -17,3 +19,9 @@ parking_lot = { workspace = true }
 rayon = { workspace = true }
 crossbeam-channel = "0.5"
 mcap-profiles = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+mcap-exact = { workspace = true }
+
+[build-dependencies]
+embed-resource = "3"

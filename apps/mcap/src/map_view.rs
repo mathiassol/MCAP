@@ -184,8 +184,11 @@ pub fn plan_frame(
                 let k = TileKey { lod: l, tx: tx as i32, tz: tz as i32 };
                 let d = center_dist(k, span);
                 wanted.push((k, Quality::Biomes, rank as f32 * 10.0 + d));
-                if l == lod && opts.quality > Quality::Biomes && l <= opts.quality.max_lod() {
-                    wanted.push((k, opts.quality, 40.0 + d));
+                if l == lod && opts.quality >= Quality::Terrain && l <= Quality::Terrain.max_lod() {
+                    wanted.push((k, Quality::Terrain, 40.0 + d));
+                }
+                if l == lod && opts.quality == Quality::Exact && l <= Quality::Exact.max_lod() {
+                    wanted.push((k, Quality::Exact, 60.0 + d));
                 }
             }
         }
