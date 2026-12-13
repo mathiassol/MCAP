@@ -72,11 +72,6 @@ pub fn smoothstep(x: f32) -> f32 {
     x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
 }
 
-#[inline]
-pub fn cube(x: f32) -> f32 {
-    x * x * x
-}
-
 /// `Math.max(float, float)`.
 #[inline]
 pub fn jmax(a: f32, b: f32) -> f32 {

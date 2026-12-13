@@ -170,6 +170,12 @@ fn main() {
 
     let mut pack = DataPack::new();
     pack.add_zip(Path::new(&jar)).expect("load jar");
+    if let Some(mods) = arg("--mods") {
+        for m in mods.split('|') {
+            let n = pack.add_zip(Path::new(m)).expect("load mod");
+            println!("mod {m}: {n} worldgen files");
+        }
+    }
     let pack = Arc::new(pack);
     let t0 = Instant::now();
     let g = Gen26::new(pack, seed, &dim).expect("create generator");

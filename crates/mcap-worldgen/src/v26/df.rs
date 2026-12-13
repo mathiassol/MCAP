@@ -467,7 +467,6 @@ pub fn parse_spline(v: &Value) -> Result<Spline, String> {
 pub trait Resolver {
     fn resolve(&self, name: &str) -> DfP;
     fn noise_range(&self, name: &str) -> Interval;
-    fn anchors(&self) -> AnchorCtx;
 }
 
 impl Df {

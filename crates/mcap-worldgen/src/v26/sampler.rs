@@ -3,7 +3,7 @@
 //! cache semantics. Both paths are kept separate on purpose: the game's results depend on
 //! which one produced a value (e.g. upscale's incremental-Y formula).
 
-use super::df::{Metric, RoundOp, Spline, UnOp};
+use super::df::{Metric, RoundOp, UnOp};
 use super::jmath::*;
 use super::noise::Noise;
 use super::upscale::{plan, AxisPlan, Upscaler};
@@ -167,17 +167,6 @@ impl Ctx {
     #[inline]
     pub fn give(&mut self, v: Vec<f32>) {
         self.pool.push(v);
-    }
-    /// `clearCaches()`.
-    pub fn clear(&mut self) {
-        for c in &mut self.cells {
-            if c.vol.is_some() {
-                let b = std::mem::take(&mut c.buf);
-                self.pool.push(b);
-            }
-            c.vol = None;
-            c.value = f32::NAN;
-        }
     }
     fn cell(&mut self, id: usize) -> &mut Cell {
         if id >= self.cells.len() {

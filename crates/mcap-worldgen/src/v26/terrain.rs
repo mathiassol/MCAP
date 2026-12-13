@@ -272,7 +272,7 @@ impl Gen26 {
         self.final_density.volume(c, &mut density, &vol);
         tm.lap(2);
 
-        let mut substance = |c: &mut Ctx, aq: &mut Option<Aquifer>, bx: i32, by: i32, bz: i32, d: f32| -> Substance {
+        let substance = |c: &mut Ctx, aq: &mut Option<Aquifer>, bx: i32, by: i32, bz: i32, d: f32| -> Substance {
             match aq {
                 Some(a) => a.compute(c, bx, by, bz, d as f64),
                 None => aquifer::disabled(&self.picker, by, d as f64),

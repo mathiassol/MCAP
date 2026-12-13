@@ -25,12 +25,6 @@ impl Param {
     pub fn join(a: Param, b: Param) -> Param {
         Param { min: a.min, max: b.max }
     }
-    #[inline]
-    fn distance(&self, t: i64, plus_one: bool) -> i64 {
-        let above = t - self.max + if plus_one { 1 } else { 0 };
-        let below = self.min - t;
-        if above > 0 { above } else { below.max(0) }
-    }
     fn span_with(&self, o: Option<Param>) -> Param {
         match o {
             None => *self,
@@ -62,16 +56,6 @@ impl Node {
         match self {
             Node::Leaf { space, .. } | Node::Sub { space, .. } => space,
         }
-    }
-    #[inline]
-    fn distance(&self, t: &[i64; 7], plus_one: bool) -> i64 {
-        let s = self.space();
-        let mut d = 0i64;
-        for i in 0..7 {
-            let v = s[i].distance(t[i], plus_one);
-            d = d.wrapping_add(v.wrapping_mul(v));
-        }
-        d
     }
 }
 

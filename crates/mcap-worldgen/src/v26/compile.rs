@@ -106,9 +106,6 @@ impl Resolver for Compiler {
     fn noise_range(&self, name: &str) -> Interval {
         self.noises.def(name).range
     }
-    fn anchors(&self) -> AnchorCtx {
-        self.anchors
-    }
 }
 
 impl Compiler {
@@ -135,10 +132,6 @@ impl Compiler {
             compiled: HashMap::new(),
             upscalers: Arc::new(UpscalerCache::default()),
         }
-    }
-
-    pub fn cache_count(&self) -> usize {
-        self.next_cache
     }
 
     /// A registry density function by id (parsed once).

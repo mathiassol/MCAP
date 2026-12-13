@@ -291,7 +291,7 @@ impl MaterialSystem {
         let n = |name: &str| comp.noises.instance(name);
         let mut bands_rng = random.from_hash_of("minecraft:clay_bands");
         let clay_bands = generate_bands(&mut bands_rng);
-        let mut legacy = |s: i64| crate::rng::LegacyRandom::new(s);
+        let legacy = |s: i64| crate::rng::LegacyRandom::new(s);
         let temperature_noise = Noise::Simplex(super::noise::Gradient::new(&mut legacy(1234), 0.0));
         let mut fr = legacy(3456);
         let f1 = super::noise::Gradient::new(&mut fr, 0.0);

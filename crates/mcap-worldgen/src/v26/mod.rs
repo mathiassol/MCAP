@@ -17,6 +17,8 @@ pub mod noise;
 pub mod prof;
 mod sampler;
 mod terrain;
+#[cfg(test)]
+mod tests;
 mod upscale;
 mod volume;
 
@@ -222,7 +224,25 @@ impl Gen26 {
                 }
                 p.lower as f32
             }
-            None => self.chunk_surface.value(c, x, 0, z),
+            None => {
+                // No preliminary surface (nether/end): scan the final density top-down in
+                // 8-block steps and interpolate the crossing.
+                let top = self.tmin + self.theight - 1;
+                let mut y = top - (top - self.tmin).rem_euclid(8);
+                let mut prev = f32::NAN;
+                while y >= self.tmin {
+                    let d = self.final_density.value(c, x, y, z);
+                    if d > 0.0 {
+                        if prev.is_nan() {
+                            return y as f32 + 1.0;
+                        }
+                        return y as f32 + 8.0 * d / (d - prev);
+                    }
+                    prev = d;
+                    y -= 8;
+                }
+                self.tmin as f32
+            }
         }
     }
 }
@@ -266,8 +286,13 @@ impl WorldGenerator for Gen26 {
                     for i in 0..w {
                         let qx = qx0 + i as i32 * step;
                         let qz = qz0 + j as i32 * step;
-                        let s = self.approx_surface(&mut sc.ctx, qx << 2, qz << 2);
-                        let qy = (jmath::floor_f32(s) >> 2).clamp(qmin, qmax);
+                        // Biomes independent of y (nether, end): no need to find the surface.
+                        let qy = if self.climate_y_dep.iter().any(|d| *d) {
+                            let s = self.approx_surface(&mut sc.ctx, qx << 2, qz << 2);
+                            (jmath::floor_f32(s) >> 2).clamp(qmin, qmax)
+                        } else {
+                            qmin
+                        };
                         out[j * w + i] = self.noise_biome(sc, qx, qy, qz);
                     }
                 }
