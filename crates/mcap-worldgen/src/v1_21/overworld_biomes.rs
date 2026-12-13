@@ -447,3 +447,68 @@ pub fn nether() -> Vec<(ParamPoint, &'static str)> {
         (p(-0.5, 0.0, 0.175), "minecraft:basalt_deltas"),
     ]
 }
+
+/// `Parameter.span(unquantize(a.min), unquantize(b.max))` (float round trip, as Blackgear's
+/// `Continentalness.span` etc. do).
+fn requant_span(a: Param, b: Param) -> Param {
+    let uq = |q: i64| q as f32 / 10000.0f32;
+    span(uq(a.min), uq(b.max))
+}
+
+/// Entries VanillaBackport appends to the overworld preset (Blackgear Platform's
+/// `OverworldBiomeBuilderMixin` at the tail of `addBiomes`), in listener order.
+pub fn vanillabackport(pale_garden: bool, sulfur_caves: bool, dappled_forest: bool) -> Vec<(ParamPoint, &'static str)> {
+    // Blackgear Platform parameter enums
+    let mid_slice_variant = [span(0.26666668, 0.4), span(0.93333334, 1.0)];
+    let high_slice_variant = [span(0.4, 0.56666666), span(0.7666667, 0.93333334)];
+    let peak_variant = [span(0.56666666, 0.7666667)];
+    let t_neutral = span(-0.15, 0.2);
+    let t_cool = span(-0.45, -0.15);
+    let h_humid = span(0.3, 1.0);
+    let h_arid = span(-1.0, -0.35);
+    let c_coast = span(-0.19, -0.11);
+    let c_near = span(-0.11, 0.03);
+    let c_mid = span(0.03, 0.3);
+    let c_far = span(0.03, 1.0); // sic: Blackgear's FAR_INLAND
+    let c_inland = span(-0.11, 0.55);
+    let e = [
+        span(-1.0, -0.78),
+        span(-0.78, -0.375),
+        span(-0.375, -0.2225),
+        span(-0.2225, 0.05),
+        span(0.05, 0.45),
+        span(0.45, 0.55),
+        span(0.55, 1.0),
+    ];
+    let surface = Param::point(0.0);
+    let mut o: Out = Vec::new();
+    let mut add = |o: &mut Out, b: &'static str, w: &[Param], t: Param, h: Param, c: Param, er: Param| {
+        for &wv in w {
+            o.push((ParamPoint { p: [t, h, c, er, surface, wv], offset: 0 }, b));
+        }
+    };
+    if pale_garden {
+        let b = "minecraft:pale_garden";
+        add(&mut o, b, &mid_slice_variant, t_neutral, h_humid, c_far, e[1]);
+        add(&mut o, b, &mid_slice_variant, t_neutral, h_humid, c_far, e[2]);
+        add(&mut o, b, &high_slice_variant, t_neutral, h_humid, requant_span(c_mid, c_far), e[2]);
+        add(&mut o, b, &high_slice_variant, t_neutral, h_humid, c_far, e[3]);
+        add(&mut o, b, &peak_variant, t_neutral, h_humid, requant_span(c_mid, c_far), e[2]);
+        add(&mut o, b, &peak_variant, t_neutral, h_humid, c_far, e[3]);
+    }
+    if sulfur_caves {
+        o.push((
+            ParamPoint {
+                p: [span(-1.0, 1.0), span(-1.0, 1.0), requant_span(c_coast, c_inland), requant_span(e[5], e[6]), span(0.2, 0.9), span(-1.1, -0.85)],
+                offset: 0,
+            },
+            "minecraft:sulfur_caves",
+        ));
+    }
+    if dappled_forest {
+        let b = "minecraft:dappled_forest";
+        add(&mut o, b, &mid_slice_variant, t_cool, h_arid, requant_span(c_near, c_far), requant_span(e[2], e[4]));
+        add(&mut o, b, &high_slice_variant, t_cool, h_arid, requant_span(c_coast, c_far), requant_span(e[2], e[4]));
+    }
+    o
+}

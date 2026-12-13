@@ -231,6 +231,13 @@ fn eval_op(g: &Graph, n: NodeId, x: i32, y: i32, z: i32, s: &mut Scratch) -> f64
             (end_island_height(n, x / 8, z / 8) as f64 - 8.0) / 128.0
         }
         Op::BlendDensity(a) => eval(g, a, x, y, z, s),
+        Op::Invert(a) => 1.0 / eval(g, a, x, y, z, s),
+        Op::CraterField => crater_strongest(x, z),
+        Op::ConfigNoise { sx, sz, scale, mul, off, noise } => {
+            let px = (x as f64 + eval(g, sx, x, y, z, s)) * scale;
+            let pz = (z as f64 + eval(g, sz, x, y, z, s)) * scale;
+            g.noises[noise as usize].get_value(px, 0.0, pz) * mul + off
+        }
         Op::Marker(k, a) => match k {
             MarkerKind::FlatCache => {
                 if s.flat_on && s.mode != Mode::Global {
@@ -488,3 +495,55 @@ impl std::hash::Hasher for FxHasher {
 }
 
 pub type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+/// `CraterField.strongestContribution` (createastronautics).
+pub fn crater_strongest(x: i32, z: i32) -> f64 {
+    let cx = mth::floor_div(x, 40);
+    let cz = mth::floor_div(z, 40);
+    let mut strongest = 0.0f64;
+    for dcx in -1..=1 {
+        for dcz in -1..=1 {
+            let c = crater_at(cx + dcx, cz + dcz, x, z);
+            if c.abs() > strongest.abs() {
+                strongest = c;
+            }
+        }
+    }
+    strongest
+}
+
+fn crater_at(cell_x: i32, cell_z: i32, x: i32, z: i32) -> f64 {
+    use crate::rng::{LegacyRandom, Random};
+    let mut h = 374761393i64
+        .wrapping_add((cell_x as i64).wrapping_mul(668265263))
+        .wrapping_add((cell_z as i64).wrapping_mul(2246822519));
+    h = (h ^ ((h as u64) >> 13) as i64).wrapping_mul(1274126177);
+    let h = h ^ ((h as u64) >> 16) as i64;
+    let mut r = LegacyRandom::new(h);
+    if r.next_double() >= 0.3 {
+        return 0.0;
+    }
+    let center_x = (cell_x as f64 + 0.2 + r.next_double() * 0.6) * 40.0;
+    let center_z = (cell_z as f64 + 0.2 + r.next_double() * 0.6) * 40.0;
+    let radius = 7 + r.next_int_bound(20);
+    let max_depth = radius as f64 * 0.32;
+    let rim_height = radius as f64 * 0.12;
+    let p1 = r.next_double() * std::f64::consts::PI * 2.0;
+    let p2 = r.next_double() * std::f64::consts::PI * 2.0;
+    let p3 = r.next_double() * std::f64::consts::PI * 2.0;
+    let dx = x as f64 - center_x;
+    let dz = z as f64 - center_z;
+    let dist = (dx * dx + dz * dz).sqrt();
+    let theta = dz.atan2(dx);
+    let wobble = 0.12 * (3.0 * theta + p1).cos() + 0.08 * (5.0 * theta + p2).cos() + 0.06 * (2.0 * theta + p3).cos();
+    let eff = radius as f64 * (1.0 + wobble);
+    let rim = jmax(2.0, eff * 0.3);
+    if dist <= eff {
+        let t = dist / eff;
+        -max_depth * (1.0 - t * t)
+    } else if dist <= eff + rim {
+        let t = (dist - eff) / rim;
+        rim_height * (std::f64::consts::PI * (1.0 - t)).sin()
+    } else {
+        0.0
+    }
+}

@@ -32,6 +32,7 @@ pub mod chunk;
 pub mod climate;
 pub mod density;
 pub mod eval;
+pub mod mods;
 pub mod mth;
 pub mod noise;
 pub mod overworld_biomes;
@@ -104,6 +105,8 @@ pub struct Settings {
     pub aquifers: bool,
     pub ore_veins: bool,
     pub legacy_random: bool,
+    /// Global fluid picker lava level (vanilla -54; Tectonic: height-limit min_y + 10).
+    pub lava_level: i32,
 }
 
 pub enum BiomeSource {
@@ -179,15 +182,86 @@ fn registry_or_inline(pack: &DataPack, registry: &str, v: &Value) -> Result<Valu
 }
 
 pub fn create(pack: Arc<DataPack>, seed: i64, dimension: &str) -> Result<Arc<dyn WorldGenerator>> {
+    let dim = dimension_json(&pack, dimension)?;
+    let gtype = dim.pointer("/generator/type").and_then(Value::as_str).unwrap_or("");
+    if gtype == "minecraft:flat" || gtype == "flat" {
+        return Ok(Arc::new(FlatGenerator::new(&pack, &dim)?));
+    }
     Ok(Arc::new(Generator::new(&pack, seed, dimension)?))
+}
+
+/// FlatLevelSource: a fixed layer stack and a single biome (no features).
+pub struct FlatGenerator {
+    info: GenInfo,
+    biome: BiomeId,
+    /// block per y from min_y upward (only the layer stack; above it is air)
+    layers: Vec<BlockId>,
+}
+
+impl FlatGenerator {
+    fn new(pack: &DataPack, dim: &Value) -> Result<FlatGenerator> {
+        let dtype = registry_or_inline(pack, "dimension_type", dim.get("type").context("dimension type")?)?;
+        let min_y = dtype.get("min_y").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let height = dtype.get("height").and_then(Value::as_i64).unwrap_or(256) as i32;
+        let st = dim.pointer("/generator/settings").context("flat settings")?;
+        let biome = biome::id(st.get("biome").and_then(Value::as_str).unwrap_or("minecraft:plains"));
+        let mut layers = Vec::new();
+        for l in st.get("layers").and_then(Value::as_array).cloned().unwrap_or_default() {
+            let b = l.get("block").and_then(Value::as_str).unwrap_or("minecraft:air");
+            let n = l.get("height").and_then(Value::as_i64).unwrap_or(1) as usize;
+            let id = block::id(b);
+            layers.extend(std::iter::repeat_n(id, n));
+        }
+        layers.truncate(height.max(0) as usize);
+        Ok(FlatGenerator {
+            info: GenInfo { min_y, height: height as u32, sea_level: 63, dialect: Dialect::V1_21, biomes: vec![biome] },
+            biome,
+            layers,
+        })
+    }
+}
+
+impl WorldGenerator for FlatGenerator {
+    fn info(&self) -> &GenInfo {
+        &self.info
+    }
+    fn biome_at_quart(&self, _: i32, _: i32, _: i32) -> BiomeId {
+        self.biome
+    }
+    fn biomes_2d(&self, _: i32, _: i32, w: usize, h: usize, _: i32, _: Option<i32>, out: &mut [BiomeId]) {
+        out[..w * h].fill(self.biome);
+    }
+    fn approx_heights(&self, _: i32, _: i32, w: usize, h: usize, _: i32, out: &mut [f32]) {
+        let top = self.layers.iter().rposition(|b| !block::is_air(*b)).map(|i| i as i32 + 1).unwrap_or(0);
+        out[..w * h].fill((self.info.min_y + top) as f32);
+    }
+    fn generate_chunk(&self, cx: i32, cz: i32, level: GenLevel) -> ChunkColumn {
+        let mut col = ChunkColumn::new(cx, cz, self.info.min_y, self.info.height, level.min(GenLevel::Surface));
+        col.biomes.fill(self.biome);
+        if level >= GenLevel::Noise {
+            for (i, &b) in self.layers.iter().enumerate() {
+                if !block::is_air(b) {
+                    for z in 0..16 {
+                        for x in 0..16 {
+                            col.set(x, self.info.min_y + i as i32, z, b);
+                        }
+                    }
+                }
+            }
+            col.recompute_heightmap();
+        }
+        col
+    }
 }
 
 impl Generator {
     pub fn new(pack: &DataPack, seed: i64, dimension: &str) -> Result<Generator> {
         let dim = dimension_json(pack, dimension)?;
         let dtype = registry_or_inline(pack, "dimension_type", dim.get("type").context("dimension type")?)?;
-        let dim_min_y = dtype.get("min_y").and_then(Value::as_i64).unwrap_or(0) as i32;
-        let dim_height = dtype.get("height").and_then(Value::as_i64).unwrap_or(256) as i32;
+        let mut dim_min_y = dtype.get("min_y").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let mut dim_height = dtype.get("height").and_then(Value::as_i64).unwrap_or(256) as i32;
+        let mods = mods::Mods::from_pack(pack);
+        let type_id = dim.get("type").and_then(Value::as_str).map(full_id);
         let wg = dim.get("generator").context("generator")?;
         let gtype = wg.get("type").and_then(Value::as_str).unwrap_or("");
         if gtype != "minecraft:noise" && gtype != "noise" {
@@ -195,8 +269,31 @@ impl Generator {
         }
         let ns = registry_or_inline(pack, "worldgen/noise_settings", wg.get("settings").context("settings")?)?;
         let noise = ns.get("noise").context("noise")?;
-        let n_min_y = noise.get("min_y").and_then(Value::as_i64).context("min_y")? as i32;
-        let n_height = noise.get("height").and_then(Value::as_i64).context("height")? as i32;
+        let mut n_min_y = noise.get("min_y").and_then(Value::as_i64).context("min_y")? as i32;
+        let mut n_height = noise.get("height").and_then(Value::as_i64).context("height")? as i32;
+        let settings_id = wg.get("settings").and_then(Value::as_str).map(full_id);
+        // Tectonic set_height_limits worldgen modifier (Lithostitched).
+        if let Some(t) = mods.tectonic_enabled() {
+            if !t.vanilla_limits() {
+                for (_, m) in mods.modifiers(pack, "tectonic:set_height_limits") {
+                    let mt = m.get("dimension_type").and_then(Value::as_str).map(full_id);
+                    let ms = m.get("noise_settings").and_then(Value::as_str).map(full_id);
+                    if mt.is_some() && mt == type_id {
+                        dim_min_y = t.min_y;
+                        dim_height = t.max_y - t.min_y;
+                    }
+                    if ms.is_some() && ms == settings_id {
+                        n_min_y = t.min_y;
+                        n_height = t.max_y - t.min_y;
+                    }
+                }
+            }
+        }
+        // Tectonic NoiseBasedChunkGeneratorMixin: overworld lava level follows the height limits.
+        let lava_level = match (mods.tectonic_enabled(), settings_id.as_deref()) {
+            (Some(t), Some(id)) if id.ends_with(":overworld") => t.min_y + 10,
+            _ => -54,
+        };
         // NoiseSettings.clampToHeightAccessor
         let min_y = n_min_y.max(dim_min_y);
         let height = (n_min_y + n_height).min(dim_min_y + dim_height) - min_y;
@@ -212,6 +309,7 @@ impl Generator {
             aquifers: ns.get("aquifers_enabled").and_then(Value::as_bool).unwrap_or(false),
             ore_veins: ns.get("ore_veins_enabled").and_then(Value::as_bool).unwrap_or(false),
             legacy_random: legacy,
+            lava_level,
         };
         let random = if legacy {
             AnyRandom::Legacy(LegacyRandom::new(seed)).fork_positional()
@@ -247,7 +345,7 @@ impl Generator {
             vein_gap: get("vein_gap")?,
         };
         let surface = match ns.get("surface_rule") {
-            Some(rule) => Some(surface::SurfaceSystem::new(pack, &mut b, rule, &s, seed).context("surface_rule")?),
+            Some(rule) => Some(surface::SurfaceSystem::new(pack, &mut b, rule, &s, seed, settings_id.as_deref()).context("surface_rule")?),
             None => None,
         };
         let g = b.finish(&r.all());
@@ -314,10 +412,16 @@ impl Generator {
                     let raw = match preset.as_str() {
                         "minecraft:overworld" => {
                             let has = |b: &str| pack.get("worldgen/biome", b).is_some();
-                            overworld_biomes::overworld(overworld_biomes::Features {
+                            let mut l = overworld_biomes::overworld(overworld_biomes::Features {
                                 cherry_grove: has("minecraft:cherry_grove"),
-                                pale_garden: has("minecraft:pale_garden"),
-                            })
+                                // Vanilla only places pale gardens from 1.21.4 (a pale_garden biome
+                                // file alone may come from a backport mod).
+                                pale_garden: version_at_least(pack, (1, 21, 4)) && has("minecraft:pale_garden"),
+                            });
+                            if let Some(vb) = mods::Mods::from_pack(pack).vanillabackport {
+                                l.extend(overworld_biomes::vanillabackport(vb.pale_garden, vb.sulfur_caves, vb.dappled_forest));
+                            }
+                            l
                         }
                         "minecraft:nether" => overworld_biomes::nether(),
                         o => bail!("unknown multi-noise preset {o}"),
@@ -581,7 +685,8 @@ impl WorldGenerator for Generator {
                 for i in 0..w {
                     let x = x0 + i as i32 * step;
                     let z = z0 + j as i32 * step;
-                    out[j * w + i] = self.approx_height(x, z, s);
+                    // Unclamped: callers (maps) need the sea floor to draw water depth.
+                    out[j * w + i] = self.approx_terrain_height(x, z, s);
                 }
             }
         })
@@ -601,6 +706,11 @@ impl Generator {
     /// (threshold 0.390625 as in `preliminarySurfaceLevel`), linearly interpolated between
     /// cell-height samples; never below sea level.
     pub fn approx_height(&self, x: i32, z: i32, s: &mut Scratch) -> f32 {
+        self.approx_terrain_height(x, z, s).max(self.s.sea_level as f32)
+    }
+
+    /// Like [`Self::approx_height`] but without the sea-level clamp (ocean floor stays visible).
+    pub fn approx_terrain_height(&self, x: i32, z: i32, s: &mut Scratch) -> f32 {
         let thr = 0.390625;
         s.mode = Mode::Global;
         s.begin_column();
@@ -624,7 +734,7 @@ impl Generator {
             y -= step;
         }
         s.end_column();
-        out.max(self.s.sea_level as f32)
+        out
     }
 }
 
@@ -645,4 +755,11 @@ fn block_level_interpolators(g: &Graph, roots: &[NodeId]) -> Vec<u32> {
     }
     out.sort();
     out
+}
+/// Game version of the pack is at least `v` (unknown versions count as 1.21.1).
+fn version_at_least(pack: &DataPack, v: (u32, u32, u32)) -> bool {
+    let id = pack.version().map(|v| v.id.clone()).unwrap_or_else(|| "1.21.1".into());
+    let mut it = id.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty()).map(|s| s.parse::<u32>().unwrap_or(0));
+    let got = (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0));
+    got >= v
 }

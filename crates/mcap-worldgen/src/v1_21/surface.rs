@@ -18,6 +18,8 @@ use std::sync::OnceLock;
 enum Cond {
     Biome(Vec<BiomeId>),
     Noise { noise: usize, min: f64, max: f64 },
+    /// VanillaBackport `SpatialNoiseThresholdConditionSource`: 3D noise at the block.
+    Noise3D { noise: usize, min: f64, max: f64 },
     VerticalGradient { random: AnyPositional, true_at: i32, false_at: i32 },
     YAbove { anchor: i32, mul: i32, add_stone: bool },
     Water { offset: i32, mul: i32, add_stone: bool },
@@ -106,6 +108,8 @@ pub struct SurfaceSystem {
     iceberg_roof: NormalNoise,
     iceberg_surface: NormalNoise,
     climates: HashMap<BiomeId, BiomeClimate>,
+    /// Tectonic BiomeMixin: temperatures are evaluated `snow_offset` blocks lower.
+    snow_offset: i32,
     default_block: BlockId,
     sea_level: i32,
     zoom_seed: i64,
@@ -153,7 +157,7 @@ impl Parser<'_, '_> {
                 l.sort();
                 Cond::Biome(l)
             }
-            "noise_threshold" => {
+            "noise_threshold" | "mcap:noise_threshold_3d" => {
                 let id = v.get("noise").and_then(Value::as_str).context("noise")?;
                 let id = if id.contains(':') { id.to_string() } else { format!("minecraft:{id}") };
                 let idx = match self.noise_ids.get(&id) {
@@ -165,11 +169,9 @@ impl Parser<'_, '_> {
                         self.noises.len() - 1
                     }
                 };
-                Cond::Noise {
-                    noise: idx,
-                    min: v.get("min_threshold").and_then(Value::as_f64).context("min_threshold")?,
-                    max: v.get("max_threshold").and_then(Value::as_f64).context("max_threshold")?,
-                }
+                let min = v.get("min_threshold").and_then(Value::as_f64).context("min_threshold")?;
+                let max = v.get("max_threshold").and_then(Value::as_f64).context("max_threshold")?;
+                if t == "noise_threshold" { Cond::Noise { noise: idx, min, max } } else { Cond::Noise3D { noise: idx, min, max } }
             }
             "vertical_gradient" => {
                 let name = v.get("random_name").and_then(Value::as_str).context("random_name")?;
@@ -346,7 +348,7 @@ pub fn zoom(seed: i64, x: i32, y: i32, z: i32) -> (i32, i32, i32) {
 }
 
 impl SurfaceSystem {
-    pub fn new(pack: &DataPack, b: &mut Builder, rule: &Value, s: &Settings, seed: i64) -> Result<SurfaceSystem> {
+    pub fn new(pack: &DataPack, b: &mut Builder, rule: &Value, s: &Settings, seed: i64, settings_id: Option<&str>) -> Result<SurfaceSystem> {
         let mut p = Parser {
             b,
             conds: Vec::new(),
@@ -355,7 +357,12 @@ impl SurfaceSystem {
             min_gen_y: s.min_y,
             gen_depth: s.height,
         };
-        let rule = p.rule(rule)?;
+        let mut rule = p.rule(rule)?;
+        // VanillaBackport NoiseBasedChunkGeneratorMixin: overworld rules are prefixed.
+        if settings_id == Some("minecraft:overworld") && p.b.mods.vanillabackport.is_some() {
+            let vb = p.rule(&vanillabackport_rules())?;
+            rule = Rule::Seq(vec![vb, rule]);
+        }
         let random = p.b.random();
         let mut n = |id: &str| p.b.plain_noise(id);
         let surface = n("minecraft:surface")?;
@@ -385,6 +392,34 @@ impl SurfaceSystem {
                 climates.insert(biome::id(&id), BiomeClimate { temperature: t, frozen });
             }
         }
+        // Lithostitched eplace_climate modifiers.
+        let mods = super::mods::Mods::from_pack(pack);
+        for (_, m) in mods.modifiers(pack, "lithostitched:replace_climate") {
+            let mut targets: Vec<String> = Vec::new();
+            let mut add = |s: &str| {
+                if let Some(tag) = s.strip_prefix('#') {
+                    targets.extend(pack.tag("worldgen/biome", tag));
+                } else {
+                    targets.push(s.to_string());
+                }
+            };
+            match m.get("biomes") {
+                Some(Value::String(s)) => add(s),
+                Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).for_each(&mut add),
+                _ => {}
+            }
+            let cl = m.get("climate").cloned().unwrap_or(Value::Null);
+            for t in targets {
+                let e = climates.entry(biome::id(&t)).or_insert(BiomeClimate { temperature: 0.5, frozen: false });
+                if let Some(v) = cl.get("temperature").and_then(Value::as_f64) {
+                    e.temperature = v as f32;
+                }
+                if let Some(v) = cl.get("temperature_modifier").and_then(Value::as_str) {
+                    e.frozen = strip(v) == "frozen";
+                }
+            }
+        }
+        let snow_offset = mods.tectonic.as_ref().map(|t| t.snow_start_offset).unwrap_or(0);
         let conds = std::mem::take(&mut p.conds);
         let noises = std::mem::take(&mut p.noises);
         Ok(SurfaceSystem {
@@ -403,6 +438,7 @@ impl SurfaceSystem {
             iceberg_roof,
             iceberg_surface,
             climates,
+            snow_offset,
             default_block: s.default_block,
             sea_level: s.sea_level,
             zoom_seed: obfuscate_seed(seed),
@@ -550,6 +586,10 @@ impl SurfaceSystem {
                 let v = self.noises[*noise].get_value(st.x as f64, 0.0, st.z as f64);
                 v >= *min && v <= *max
             }
+            Cond::Noise3D { noise, min, max } => {
+                let v = self.noises[*noise].get_value(st.x as f64, st.y as f64, st.z as f64);
+                v >= *min && v <= *max
+            }
             Cond::VerticalGradient { random, true_at, false_at } => {
                 let y = st.y;
                 if y <= *true_at {
@@ -571,7 +611,7 @@ impl SurfaceSystem {
             }
             Cond::Temperature => {
                 let b = st.block_biome(wg, col, s);
-                self.climate(b).temperature_at(st.x, st.y, st.z) < 0.15
+                self.climate(b).temperature_at(st.x, st.y - self.snow_offset, st.z) < 0.15
             }
             Cond::Steep => {
                 let lx = st.x & 15;
@@ -650,7 +690,7 @@ impl SurfaceSystem {
         }
         let roof = (self.iceberg_roof.get_value(x as f64 * 1.17, 0.0, z as f64 * 1.17) * 1.5).abs();
         let mut top = mth::jmin(d * d * 1.2, (roof * 40.0).ceil() + 14.0);
-        if self.climate(b).temperature_at(x, 63, z) > 0.1 {
+        if self.climate(b).temperature_at(x, 63 - self.snow_offset, z) > 0.1 {
             top -= 2.0;
         }
         let bottom;
@@ -857,3 +897,31 @@ impl<'a> Ctx<'a> {
     }
 }
 
+
+/// `ModSurfaceRuleData.makeRules()` of VanillaBackport, as JSON (float literals widened like Java).
+fn vanillabackport_rules() -> Value {
+    let f = |x: f32| x as f64;
+    let st = |n: &str| serde_json::json!({"type": "minecraft:block", "result_state": {"Name": n}});
+    let n3 = |min: f64, max: f64, then: Value| {
+        serde_json::json!({"type": "minecraft:condition",
+            "if_true": {"type": "mcap:noise_threshold_3d", "noise": "minecraft:sulfur_cave_gradient", "min_threshold": min, "max_threshold": max},
+            "then_run": then})
+    };
+    serde_json::json!({"type": "minecraft:sequence", "sequence": [
+        {"type": "minecraft:condition", "if_true": {"type": "minecraft:biome", "biome_is": ["minecraft:dappled_forest"]},
+         "then_run": {"type": "minecraft:condition",
+            "if_true": {"type": "minecraft:noise_threshold", "noise": "minecraft:small_patch", "min_threshold": f(1.2), "max_threshold": f64::MAX},
+            "then_run": st("minecraft:coarse_dirt")}},
+        {"type": "minecraft:condition", "if_true": {"type": "minecraft:biome", "biome_is": ["minecraft:sulfur_caves"]},
+         "then_run": {"type": "minecraft:sequence", "sequence": [
+            {"type": "minecraft:condition",
+             "if_true": {"type": "minecraft:vertical_gradient", "random_name": "minecraft:bedrock",
+                         "true_at_and_below": {"above_bottom": 0}, "false_at_and_above": {"above_bottom": 5}},
+             "then_run": st("minecraft:bedrock")},
+            n3(f(-0.4), f(-0.1), st("minecraft:cinnabar")),
+            n3(0.0, f(0.4), st("minecraft:sulfur")),
+            n3(f(0.4), f64::MAX, st("minecraft:cinnabar")),
+            {"type": "minecraft:condition", "if_true": {"type": "minecraft:above_preliminary_surface"}, "then_run": st("minecraft:stone")}
+         ]}}
+    ]})
+}

@@ -17,3 +17,4 @@ rayon = { workspace = true }
 [dev-dependencies]
 mcap-profiles = { path = "../mcap-profiles" }
 mcap-anvil = { workspace = true }
+mcap-exact = { workspace = true }

@@ -145,3 +145,33 @@ fn biome_zoom_seed() {
     let h = sha2::Sha256::digest([0u8; 8]);
     assert_eq!(v, i64::from_le_bytes(h[0..8].try_into().unwrap()));
 }
+
+#[test]
+fn tectonic_config_semantics() {
+    use mcap_worldgen::v1_21::mods::Tectonic;
+    let d = Tectonic::default();
+    assert_eq!((d.min_y, d.max_y, d.snow_start_offset), (-64, 320, 128));
+    assert_eq!(d.value("underground_rivers"), -1.0);
+    assert_eq!(d.value("alternate_erosion_scale"), 1.0);
+    assert!(!d.test("disable_islands"));
+    let v: serde_json::Value = serde_json::json!({
+        "minor_version": 1,
+        "general": {"mod_enabled": true, "snow_start_offset": 200},
+        "global_terrain": {"min_y": -128, "max_y": 640, "vertical_scale": 1.75},
+        "islands": {"enabled": false, "noise_scale": 0.2},
+        "biomes": {"temperature_scale": 0.3, "temperature_multiplier": 1.0, "temperature_offset": 0.1}
+    });
+    let t = Tectonic::from_json(&v);
+    assert_eq!((t.min_y, t.max_y, t.snow_start_offset), (-128, 640, 200));
+    assert_eq!(t.value("vertical_scale"), 1.75);
+    assert!(t.test("disable_islands") && t.test("increased_height"));
+    // legacy noise codec needs all three fields; island noise falls back to the default
+    assert_eq!(t.island_noise.scale, 0.11);
+    assert_eq!(t.temperature.offset, 0.1);
+    // invalid limits (not a multiple of 16) fall back to vanilla
+    let t = Tectonic::from_json(&serde_json::json!({"general": {"mod_enabled": true}, "global_terrain": {"min_y": -100, "max_y": 640}}));
+    assert!(t.vanilla_limits());
+    // v2 format
+    let t = Tectonic::from_json(&serde_json::json!({"enabled": true, "feature_toggles": {"increased_height": true}, "terrain_scales": {"ocean_depth": -0.2}}));
+    assert_eq!((t.max_y, t.ocean_depth), (640, -0.2));
+}

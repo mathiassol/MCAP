@@ -725,6 +725,22 @@ pub fn build_datapack_report(profile: &Profile, world: Option<&WorldInfo>, cache
     for (k, v) in files {
         dp.insert(&k, v.to_vec());
     }
+    // Reserved `mcap/` paths for the generator: loaded mod ids (code-side worldgen changes such
+    // as mixins depend on them) and resolved configs of mods whose code reads config at worldgen.
+    let mut loaded: Vec<&String> = b.loaded.iter().collect();
+    loaded.sort();
+    if let Ok(v) = serde_json::to_vec(&loaded) {
+        dp.insert("mcap/loaded_mods.json", v);
+    }
+    for ns in ["tectonic", "lithostitched", "terralith", "vanillabackport"] {
+        if b.loaded.contains(ns) {
+            if let Some(cfg) = b.config(ns) {
+                if let Ok(v) = serde_json::to_vec(&cfg) {
+                    dp.insert(&format!("mcap/config/{ns}.json"), v);
+                }
+            }
+        }
+    }
     dp.layers = b.report.layers.clone();
     b.report.file_count = dp.file_count();
     Ok((dp, b.report))

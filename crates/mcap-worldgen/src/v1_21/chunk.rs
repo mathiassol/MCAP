@@ -109,8 +109,9 @@ impl NoiseChunk {
 #[inline]
 fn global_fluid(wg: &Generator, y: i32) -> FluidStatus {
     let sea = wg.s.sea_level;
-    if y < (-54).min(sea) {
-        FluidStatus { level: -54, fluid: wg.blocks.lava }
+    let lava = wg.s.lava_level;
+    if y < lava.min(sea) {
+        FluidStatus { level: lava, fluid: wg.blocks.lava }
     } else {
         FluidStatus { level: sea, fluid: wg.blocks.default_fluid }
     }

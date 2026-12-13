@@ -134,6 +134,12 @@ pub enum Op {
     Marker(MarkerKind, NodeId),
     /// `blend_density` with an empty blender: identity, but unbounded.
     BlendDensity(NodeId),
+    /// `tectonic:invert`: `1 / x`.
+    Invert(NodeId),
+    /// `tectonic:config_noise` with `smoother_scaling`: noise((x + sx) * scale, 0, (z + sz) * scale) * mul + off.
+    ConfigNoise { sx: NodeId, sz: NodeId, scale: f64, mul: f64, off: f64, noise: u32 },
+    /// `createastronautics:crater_field`.
+    CraterField,
 }
 
 /// How a node's value may be memoised during evaluation.
@@ -217,6 +223,12 @@ pub struct Builder<'a> {
     noise_ids: HashMap<String, u32>,
     blended_ids: HashMap<String, u32>,
     ref_stack: Vec<String>,
+    pub mods: super::mods::Mods,
+    /// Active `lithostitched:wrap_density_function` modifiers: (target id, wrapper json).
+    wraps: Vec<(String, Value)>,
+    /// Substitutions for `lithostitched:wrapped_marker` / `original_marker` while parsing a wrapper.
+    marker_wrapped: Option<NodeId>,
+    marker_original: Option<NodeId>,
 }
 
 fn strip_ns(s: &str) -> &str {
@@ -233,7 +245,20 @@ fn f64_of(v: &Value, k: &str) -> Result<f64> {
 
 impl<'a> Builder<'a> {
     pub fn new(pack: &'a DataPack, seed: i64, legacy: bool, random: AnyPositional) -> Self {
+        let mods = super::mods::Mods::from_pack(pack);
+        let wraps = mods
+            .modifiers(pack, "lithostitched:wrap_density_function")
+            .into_iter()
+            .filter_map(|(_, v)| {
+                let t = v.get("target_function")?.as_str()?.to_string();
+                Some((full_id(&t), v.get("wrapper_function")?.clone()))
+            })
+            .collect();
         Builder {
+            mods,
+            wraps,
+            marker_wrapped: None,
+            marker_original: None,
             pack,
             seed,
             legacy,
@@ -284,7 +309,8 @@ impl<'a> Builder<'a> {
             .iter()
             .map(|a| a.as_f64().unwrap_or(0.0))
             .collect();
-        let n = self.make_noise(&key, first, &amps);
+        let seed_name = self.mods.noise_seed_name(&key);
+        let n = self.make_noise(&seed_name, first, &amps);
         let idx = self.g.noises.len() as u32;
         self.g.noises.push(n);
         self.noise_ids.insert(key, idx);
@@ -320,7 +346,7 @@ impl<'a> Builder<'a> {
         let first = p.get("firstOctave").and_then(Value::as_i64).context("firstOctave")? as i32;
         let amps: Vec<f64> =
             p.get("amplitudes").and_then(Value::as_array).context("amplitudes")?.iter().map(|a| a.as_f64().unwrap_or(0.0)).collect();
-        let mut r = self.random.from_hash_of(&id);
+        let mut r = self.random.from_hash_of(&self.mods.noise_seed_name(&id));
         Ok(NormalNoise::new(&mut r, first, &amps, true))
     }
 
@@ -368,7 +394,9 @@ impl<'a> Builder<'a> {
             Op::Spline(s) => self.spline_yindep(*s),
             Op::Blended(_) => false,
             Op::EndIslands => true,
-            Op::Marker(_, a) | Op::BlendDensity(a) => ind(a),
+            Op::Marker(_, a) | Op::BlendDensity(a) | Op::Invert(a) => ind(a),
+            Op::ConfigNoise { sx, sz, .. } => ind(sx) && ind(sz),
+            Op::CraterField => true,
         }
     }
 
@@ -508,7 +536,18 @@ impl<'a> Builder<'a> {
         self.ref_stack.push(id.clone());
         let r = self.parse(&v).with_context(|| format!("in density function {id}"));
         self.ref_stack.pop();
-        let n = r?;
+        let mut n = r?;
+        // lithostitched:wrap_density_function (DensityFunctionInjectorHelper.wrap)
+        let wraps: Vec<Value> = self.wraps.iter().filter(|(t, _)| *t == id).map(|(_, w)| w.clone()).collect();
+        let original = n;
+        for w in wraps {
+            let saved = (self.marker_wrapped, self.marker_original);
+            self.marker_wrapped = Some(n);
+            self.marker_original = Some(original);
+            let r = self.parse(&w).with_context(|| format!("wrapper of density function {id}"));
+            (self.marker_wrapped, self.marker_original) = saved;
+            n = r?;
+        }
         self.refs.insert(id, n);
         Ok(n)
     }
@@ -669,6 +708,52 @@ impl<'a> Builder<'a> {
                 }
                 self.push(Op::EndIslands, -0.84375, 0.5625)
             }
+            "tectonic:config_constant" => {
+                let key = v.get("key").and_then(Value::as_str).context("key")?;
+                let val = self.mods.tectonic.clone().unwrap_or_default().value(key);
+                self.constant(val)
+            }
+            "tectonic:config_noise" => {
+                let key = v.get("key").and_then(Value::as_str).context("key")?;
+                let st = self.mods.tectonic.clone().unwrap_or_default().noise_state(key).with_context(|| format!("unknown tectonic noise state {key}"))?;
+                let n = self.noise(v.get("noise").context("noise")?)?;
+                let sx = self.arg(v, "shift_x")?;
+                let sz = self.arg(v, "shift_z")?;
+                let m = self.g.noises[n as usize].max_value();
+                if st.smoother {
+                    self.push(Op::ConfigNoise { sx, sz, scale: st.scale, mul: st.multiplier, off: st.offset, noise: n }, -m, m)
+                } else {
+                    // mapAll -> add(mul(shiftedNoise2d(sx, sz, scale, noise), multiplier), offset)
+                    let zero = self.constant(0.0);
+                    let sn = self.push(Op::ShiftedNoise { sx, sy: zero, sz, xz: st.scale, y: 0.0, noise: n }, -m, m);
+                    let cm = self.constant(st.multiplier);
+                    let mul = self.two("mul", sn, cm);
+                    let co = self.constant(st.offset);
+                    self.two("add", mul, co)
+                }
+            }
+            "tectonic:config_clamp" => {
+                // mapAll -> input.clamp(min.maxValue(), max.minValue())
+                let input = self.arg(v, "input")?;
+                let lo = self.arg(v, "min")?;
+                let hi = self.arg(v, "max")?;
+                let (lo, hi) = (self.bounds(lo).1, self.bounds(hi).0);
+                if let Some(c) = self.g.is_const(input) {
+                    self.push(Op::Const(mth::clamp(c, lo, hi)), lo, hi)
+                } else {
+                    self.push(Op::Clamp(input, lo, hi), lo, hi)
+                }
+            }
+            "tectonic:invert" => {
+                let a = self.arg(v, "argument")?;
+                let (mn, mx) = self.bounds(a);
+                // Invert.create keeps the *input* bounds unless they straddle zero.
+                let (mn, mx) = if mn < 0.0 && mx > 0.0 { (f64::NEG_INFINITY, f64::INFINITY) } else { (mn, mx) };
+                self.push(Op::Invert(a), mn, mx)
+            }
+            "createastronautics:crater_field" => self.push(Op::CraterField, -8.32, 3.12),
+            "lithostitched:wrapped_marker" => self.marker_wrapped.context("lithostitched:wrapped_marker outside a wrapper")?,
+            "lithostitched:original_marker" => self.marker_original.context("lithostitched:original_marker outside a wrapper")?,
             "blend_alpha" => self.constant(1.0),
             "blend_offset" | "beardifier" => self.constant(0.0),
             "blend_density" => {
@@ -834,9 +919,10 @@ pub fn linear_extend(x: f32, locs: &[f32], v: f32, ders: &[f32], i: usize) -> f3
 /// Direct child nodes (spline coordinates included).
 pub fn children(g: &Graph, id: NodeId) -> Vec<NodeId> {
     match &g.nodes[id as usize].op {
-        Op::Const(_) | Op::YGrad { .. } | Op::Noise { .. } | Op::ShiftA(_) | Op::ShiftB(_) | Op::Shift(_) | Op::Blended(_) | Op::EndIslands => vec![],
+        Op::Const(_) | Op::YGrad { .. } | Op::Noise { .. } | Op::ShiftA(_) | Op::ShiftB(_) | Op::Shift(_) | Op::Blended(_) | Op::EndIslands | Op::CraterField => vec![],
         Op::Add(a, b) | Op::Mul(a, b) | Op::Min(a, b) | Op::Max(a, b) => vec![*a, *b],
-        Op::AddC(a, _) | Op::MulC(a, _) | Op::Map(_, a) | Op::Clamp(a, _, _) | Op::Marker(_, a) | Op::BlendDensity(a) => vec![*a],
+        Op::AddC(a, _) | Op::MulC(a, _) | Op::Map(_, a) | Op::Clamp(a, _, _) | Op::Marker(_, a) | Op::BlendDensity(a) | Op::Invert(a) => vec![*a],
+        Op::ConfigNoise { sx, sz, .. } => vec![*sx, *sz],
         Op::ShiftedNoise { sx, sy, sz, .. } => vec![*sx, *sy, *sz],
         Op::Weird { input, .. } => vec![*input],
         Op::RangeChoice { input, in_range, out_range, .. } => vec![*input, *in_range, *out_range],
