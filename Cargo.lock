@@ -1990,6 +1990,7 @@ dependencies = [
  "mcap-anvil",
  "mcap-core",
  "md-5",
+ "parking_lot",
  "rayon",
  "serde_json",
  "sha2",
