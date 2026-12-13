@@ -1854,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "mcap"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1878,7 +1878,7 @@ dependencies = [
 
 [[package]]
 name = "mcap-anvil"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1888,7 +1888,7 @@ dependencies = [
 
 [[package]]
 name = "mcap-assets"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "image",
@@ -1901,7 +1901,7 @@ dependencies = [
 
 [[package]]
 name = "mcap-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "parking_lot",
@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "mcap-exact"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "log",
@@ -1930,7 +1930,7 @@ dependencies = [
 
 [[package]]
 name = "mcap-profiles"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "flate2",
@@ -1950,7 +1950,7 @@ dependencies = [
 
 [[package]]
 name = "mcap-render"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -1962,7 +1962,7 @@ dependencies = [
 
 [[package]]
 name = "mcap-setup"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "embed-resource",
  "log",
@@ -1972,7 +1972,7 @@ dependencies = [
 
 [[package]]
 name = "mcap-update"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "log",
  "serde",
@@ -1984,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "mcap-worldgen"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "mcap-anvil",

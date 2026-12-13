@@ -135,17 +135,24 @@ fn lz4_java_block(raw: &[u8]) -> Result<Vec<u8>> {
 fn status_level(s: &str) -> GenLevel {
     let s = s.trim_start_matches("minecraft:");
     match s {
-        "empty" | "structure_starts" | "structure_references" | "biomes" => GenLevel::Biomes,
-        "noise" => GenLevel::Noise,
+        "empty" | "structure_starts" | "structure_references" | "biomes" | "noise_biomes" => GenLevel::Biomes,
+        "noise" | "terrain" => GenLevel::Noise,
         "surface" => GenLevel::Surface,
         _ => GenLevel::Full, // carvers, features, initialize_light, light, spawn, full
     }
 }
 
-/// Canonical state string from a palette entry compound `{Name, Properties}`.
+/// Canonical state string from a palette entry: `{Name, Properties}` (1.18–1.21),
+/// a plain string, `{id, properties}` or `{"": ...}` (26.x).
 pub fn palette_state(e: &Tag) -> BlockId {
-    let name = e.get("Name").and_then(Tag::as_str).unwrap_or("minecraft:air");
-    match e.get("Properties").and_then(Tag::as_compound) {
+    if let Tag::String(s) = e {
+        return block::id(s);
+    }
+    if let Some(s) = e.get("").and_then(Tag::as_str) {
+        return block::id(s);
+    }
+    let name = e.get("Name").or_else(|| e.get("id")).and_then(Tag::as_str).unwrap_or("minecraft:air");
+    match e.get("Properties").or_else(|| e.get("properties")).and_then(Tag::as_compound) {
         Some(props) if !props.is_empty() => {
             let p: Vec<(&str, &str)> = props.iter().map(|(k, v)| (k.as_str(), v.as_str().unwrap_or(""))).collect();
             block::id(&block::state_string(name, &p))
@@ -170,6 +177,14 @@ fn unpack(data: &[i64], bits: u32, count: usize, out: &mut Vec<u32>) {
     }
 }
 
+/// Infer bits per entry from the packed array length (entries never straddle longs).
+fn bits_from_len(len: usize, count: usize) -> Option<u32> {
+    if len == 0 {
+        return None;
+    }
+    (1..=32u32).find(|&b| count.div_ceil((64 / b) as usize) == len)
+}
+
 fn bits_for(n: usize, min: u32) -> u32 {
     if n <= 1 {
         return 0;
@@ -184,7 +199,7 @@ pub fn decode_chunk(root: &Tag) -> Result<(ChunkColumn, String)> {
     let root = root.get("Level").unwrap_or(root);
     let cx = root.get("xPos").and_then(Tag::as_i64).context("xPos")? as i32;
     let cz = root.get("zPos").and_then(Tag::as_i64).context("zPos")? as i32;
-    let status = root.get("Status").and_then(Tag::as_str).unwrap_or("minecraft:full").to_string();
+    let status = root.get("Status").or_else(|| root.get("status")).and_then(Tag::as_str).unwrap_or("minecraft:full").to_string();
     let sections = root.get("sections").and_then(Tag::as_list).unwrap_or(&[]);
     let mut min_sy = i32::MAX;
     let mut max_sy = i32::MIN;
@@ -217,7 +232,7 @@ pub fn decode_chunk(root: &Tag) -> Result<(ChunkColumn, String)> {
                 col.sections[si] = Section::Uniform(pal[0]);
             } else if pal.len() > 1 {
                 let data = bs.get("data").and_then(Tag::as_longs).unwrap_or(&[]);
-                unpack(data, bits_for(pal.len(), 4), 4096, &mut idx);
+                unpack(data, bits_from_len(data.len(), 4096).unwrap_or(bits_for(pal.len(), 4)), 4096, &mut idx);
                 let mut arr = Box::new([block::AIR; 4096]);
                 for (i, &p) in idx.iter().enumerate() {
                     arr[i] = pal.get(p as usize).copied().unwrap_or(block::AIR);
@@ -231,13 +246,30 @@ pub fn decode_chunk(root: &Tag) -> Result<(ChunkColumn, String)> {
                 .and_then(Tag::as_list)
                 .unwrap_or(&[])
                 .iter()
-                .map(|t| biome::id(t.as_str().unwrap_or("mcap:unknown")))
+                .map(|t| {
+                    let name = match t {
+                        Tag::String(s) => s.as_str(),
+                        _ => t.get("").or_else(|| t.get("id")).and_then(Tag::as_str).unwrap_or("mcap:unknown"),
+                    };
+                    biome::id(name)
+                })
                 .collect();
             if !pal.is_empty() {
                 let data = bi.get("data").and_then(Tag::as_longs).unwrap_or(&[]);
-                unpack(data, bits_for(pal.len(), 0), 64, &mut idx);
-                for (i, &p) in idx.iter().enumerate() {
-                    col.biomes[si * 64 + i] = pal.get(p as usize).copied().unwrap_or_default();
+                // 1.18–1.21: 64 quart biomes; 26.4+: 4096 per-block biomes.
+                let per_block = pal.len() > 1 && data.len() * 64 >= 4096 * bits_for(pal.len(), 1) as usize;
+                if per_block {
+                    unpack(data, bits_from_len(data.len(), 4096).unwrap_or(bits_for(pal.len(), 1)), 4096, &mut idx);
+                    for q in 0..64usize {
+                        let (qx, qz, qy) = (q & 3, (q >> 2) & 3, q >> 4);
+                        let i = ((qy * 4) << 8) | ((qz * 4) << 4) | (qx * 4);
+                        col.biomes[si * 64 + q] = pal.get(idx[i] as usize).copied().unwrap_or_default();
+                    }
+                } else {
+                    unpack(data, bits_from_len(data.len(), 64).unwrap_or(bits_for(pal.len(), 0)), 64, &mut idx);
+                    for (i, &p) in idx.iter().enumerate() {
+                        col.biomes[si * 64 + i] = pal.get(p as usize).copied().unwrap_or_default();
+                    }
                 }
             }
         }
