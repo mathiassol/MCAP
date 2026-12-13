@@ -62,6 +62,8 @@ pub struct Target {
     pub mc_version: String,
     pub profile: Option<Arc<mcap_profiles::Profile>>,
     pub worlds: Vec<(String, i64)>,
+    /// Edit revision (world testers): part of the cache identity.
+    pub rev: u64,
 }
 
 enum LoadMsg {
@@ -102,6 +104,11 @@ pub struct App {
     play_after_eula: bool,
     play_without_exact: bool,
     server_wanted: bool,
+    /// Sidebar tab: 0 = launcher profiles, 1 = world tester.
+    tab: usize,
+    testers: Vec<crate::tester::Tester>,
+    tester_ui: crate::tester_ui::TesterUi,
+    import_from: usize,
     store: Option<Arc<crate::store::WorldStore>>,
 }
 
@@ -124,7 +131,9 @@ impl App {
             r.callback_resources.insert(map);
             r.callback_resources.insert(world);
         }
-        let targets = crate::profiles_glue::discover_targets();
+        let mut targets = crate::profiles_glue::discover_targets();
+        let testers = crate::tester::list();
+        targets.extend(testers.iter().map(crate::profiles_glue::tester_target));
         let st = crate::settings::Settings::load();
         let mut app = App {
             targets,
@@ -164,9 +173,15 @@ impl App {
             play_after_eula: false,
             play_without_exact: false,
             server_wanted: false,
+            tab: 0,
+            testers: Vec::new(),
+            tester_ui: Default::default(),
+            import_from: 0,
             store: None,
         };
+        app.testers = testers;
         app.selected = app.targets.iter().position(|t| t.id == st.target).unwrap_or(0);
+        app.tab = if st.target.starts_with("tester:") { 1 } else { 0 };
         app.seed_text = if st.seed.trim().is_empty() { random_seed().to_string() } else { st.seed.clone() };
         app.cam.center = DVec2::new(st.center[0], st.center[1]);
         app.cam.zoom = st.zoom.clamp(map_view::MIN_ZOOM, map_view::MAX_ZOOM);
@@ -194,7 +209,7 @@ impl App {
         let seed = self.current_seed();
         self.applied_seed = Some(seed);
         let world = t.profile.as_ref().and_then(|p| p.worlds.iter().find(|w| w.seed == Some(seed)).cloned());
-        let data_id = format!("{}|{}", t.id, world.as_ref().map(|w| w.dir.display().to_string()).unwrap_or_default());
+        let data_id = format!("{}#{}|{}", t.id, t.rev, world.as_ref().map(|w| w.dir.display().to_string()).unwrap_or_default());
         let spec = WorldSpec {
             profile_id: data_id.clone(),
             mc_version: t.mc_version.clone(),
@@ -440,6 +455,99 @@ impl App {
         ));
     }
 
+    /// Re-read a tester from disk and reload the world if it is selected.
+    fn refresh_tester(&mut self, id: &str) {
+        let Some(t) = self.testers.iter().find(|t| t.id() == id).cloned() else { return };
+        let target = crate::profiles_glue::tester_target(&t);
+        if let Some(i) = self.targets.iter().position(|x| x.id == id) {
+            self.targets[i] = target;
+            if i == self.selected {
+                self.profile_data = None;
+                self.apply();
+            }
+        }
+    }
+
+    fn add_tester(&mut self, t: crate::tester::Tester) {
+        self.targets.push(crate::profiles_glue::tester_target(&t));
+        self.testers.push(t);
+        self.selected = self.targets.len() - 1;
+        self.profile_data = None;
+        self.apply();
+    }
+
+    fn selected_tester(&self) -> Option<usize> {
+        let id = &self.targets.get(self.selected)?.id;
+        self.testers.iter().position(|t| t.id() == *id)
+    }
+
+    fn tester_sidebar(&mut self, ui: &mut egui::Ui) -> Option<usize> {
+        let mut clicked = None;
+        section(ui, "Test worlds");
+        egui::ScrollArea::vertical().id_salt("testers").max_height(170.0).show(ui, |ui| {
+            for (i, t) in self.targets.iter().enumerate().filter(|(_, t)| t.id.starts_with("tester:")) {
+                if profile_row(ui, i == self.selected, &t.name, &t.detail).clicked() {
+                    clicked = Some(i);
+                }
+            }
+            if self.testers.is_empty() {
+                ui.label(RichText::new("No test worlds yet").color(TEXT_DIM));
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui.button("New").on_hover_text("Start from scratch").clicked() {
+                self.tester_ui.creating = !self.tester_ui.creating;
+            }
+            let profiles: Vec<(usize, String)> = self
+                .targets
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.profile.is_some() && !t.id.starts_with("tester:"))
+                .map(|(i, t)| (i, t.name.clone()))
+                .collect();
+            if !profiles.is_empty() {
+                let cur = profiles.iter().find(|(i, _)| *i == self.import_from).map(|p| p.1.clone()).unwrap_or_else(|| profiles[0].1.clone());
+                egui::ComboBox::from_id_salt("import-from").selected_text(cur).width(110.0).show_ui(ui, |ui| {
+                    for (i, n) in &profiles {
+                        ui.selectable_value(&mut self.import_from, *i, n);
+                    }
+                });
+                if ui.button("Import").on_hover_text("Copy this profile's worldgen mods (with dependencies) and configs").clicked() {
+                    let src = self.targets.get(self.import_from).filter(|t| !t.id.starts_with("tester:")).or_else(|| self.targets.get(profiles[0].0));
+                    if let Some(p) = src.and_then(|t| t.profile.clone()) {
+                        match crate::tester::Tester::import(&p, &format!("{} test", p.name)) {
+                            Ok(t) => self.add_tester(t),
+                            Err(e) => self.error = Some(format!("Import failed: {e:#}")),
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(t) = self.tester_ui.new_form(ui) {
+            self.add_tester(t);
+        }
+        if let Some(ti) = self.selected_tester() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let b = egui::Button::new(RichText::new("Mods & config").color(ACCENT_TEXT)).fill(ACCENT);
+                if ui.add(b).clicked() {
+                    self.tester_ui.open = true;
+                }
+                if ui.button("Delete").clicked() {
+                    let t = self.testers.remove(ti);
+                    let id = t.id();
+                    t.delete();
+                    self.targets.retain(|x| x.id != id);
+                    self.selected = 0;
+                    self.profile_data = None;
+                    self.apply();
+                }
+            });
+        }
+        clicked
+    }
+
     // ----------------------------------------------------------------------------------- UI
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
@@ -453,19 +561,25 @@ impl App {
         });
         ui.add_space(14.0);
 
-        section(ui, "Profile");
+        self.tab = segmented(ui, "sidebar-tab", self.tab, &[("Profiles", "Your launcher profiles"), ("World tester", "Build test setups from worldgen mods")]);
+        ui.add_space(10.0);
         let mut clicked = None;
-        egui::ScrollArea::vertical().id_salt("profiles").max_height(220.0).show(ui, |ui| {
-            for (i, t) in self.targets.iter().enumerate() {
-                let sel = i == self.selected;
-                if profile_row(ui, sel, &t.name, &t.detail).clicked() {
-                    clicked = Some(i);
+        if self.tab == 0 {
+            section(ui, "Profile");
+            egui::ScrollArea::vertical().id_salt("profiles").max_height(220.0).show(ui, |ui| {
+                for (i, t) in self.targets.iter().enumerate().filter(|(_, t)| !t.id.starts_with("tester:")) {
+                    let sel = i == self.selected;
+                    if profile_row(ui, sel, &t.name, &t.detail).clicked() {
+                        clicked = Some(i);
+                    }
                 }
-            }
-            if self.targets.is_empty() {
-                ui.label(RichText::new("No profiles found").color(TEXT_DIM));
-            }
-        });
+                if self.targets.is_empty() {
+                    ui.label(RichText::new("No profiles found").color(TEXT_DIM));
+                }
+            });
+        } else {
+            clicked = self.tester_sidebar(ui);
+        }
         if let Some(i) = clicked {
             if i != self.selected {
                 self.selected = i;
@@ -823,6 +937,18 @@ impl eframe::App for App {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
         self.eula_dialog(ui.ctx());
+        if let Some(ti) = self.selected_tester() {
+            let mut t = self.testers[ti].clone();
+            let out = self.tester_ui.window(ui.ctx(), &mut t);
+            // Background installs bumped the revision on disk; re-read it.
+            let fresh = if out.changed { crate::tester::list().into_iter().find(|x| x.id() == t.id()).unwrap_or(t) } else { t };
+            let id = fresh.id();
+            let changed = out.changed || fresh.meta.revision != self.testers[ti].meta.revision;
+            self.testers[ti] = fresh;
+            if changed {
+                self.refresh_tester(&id);
+            }
+        }
         self.upload_tiles(frame);
         if self.play.is_some() {
             egui::CentralPanel::default().frame(Frame::NONE.fill(Color32::BLACK)).show(ui, |ui| self.play_panel(ui, frame));

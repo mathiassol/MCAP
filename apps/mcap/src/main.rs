@@ -12,6 +12,8 @@ mod mesher;
 mod settings;
 mod store;
 mod summary;
+mod tester;
+mod tester_ui;
 mod theme;
 mod tiles;
 mod world;

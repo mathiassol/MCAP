@@ -24,6 +24,7 @@ pub fn discover_targets() -> Vec<Target> {
                 mc_version: v.into(),
                 profile: None,
                 worlds: vec![],
+                rev: 0,
             });
         }
     }
@@ -50,5 +51,21 @@ fn target_for(p: Arc<Profile>) -> Target {
         mc_version: p.mc_version.clone(),
         worlds,
         profile: Some(p),
+        rev: 0,
+    }
+}
+
+pub fn tester_target(t: &crate::tester::Tester) -> Target {
+    let p = Arc::new(t.profile());
+    let mods = p.mods.iter().filter(|m| m.enabled).count();
+    let loader = if t.meta.loader == "vanilla" { String::new() } else { format!(" · {}", t.meta.loader) };
+    Target {
+        id: t.id(),
+        name: t.meta.name.clone(),
+        detail: format!("{}{loader} · {mods} mods", t.meta.mc_version),
+        mc_version: t.meta.mc_version.clone(),
+        worlds: vec![],
+        profile: Some(p),
+        rev: t.meta.revision,
     }
 }
